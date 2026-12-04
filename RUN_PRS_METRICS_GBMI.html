@@ -389,12 +389,15 @@ risk of progressing from T1 to T2 among people with T1</li>
 <li><a href="#section-4-3">4.3 Covariate file</a></li>
 <li><a href="#section-4-4">4.4 Recruitment-age file</a></li>
 <li><a href="#section-4-5">4.5 Population keep-list (optional)</a></li>
+<li><a href="#section-4-6">4.6 Death file (shared-T1 design)</a></li>
 </ul></li>
 <li><a href="#section-5">5. Set variables</a></li>
 <li><a href="#section-6">6. Run the pipeline</a>
 <ul>
 <li><a href="#section-6-1">6.1 Layer 1: GWAS-aligned analysis</a></li>
 <li><a href="#section-6-2">6.2 Layer 2: prospective validation</a></li>
+<li><a href="#section-6-3">6.3 Shared-T1 and shared-T2 designs (after
+the per-trajectory runs)</a></li>
 </ul></li>
 <li><a href="#section-7">7. Confirm the run succeeded</a></li>
 <li><a href="#section-8">8. What to share</a>
@@ -424,10 +427,12 @@ pipeline.</p></li>
 <li><p>Edit the variables in Section 5.</p></li>
 <li><p>Put the variable block and pipeline command into your site’s job
 script, or run them within an allocated compute-node session.</p></li>
-<li><p>Confirm the job ends with:</p>
+<li><p>Confirm the job output contains, near the end:</p>
 <pre class="text"><code>RUN COMPLETE: yes</code></pre></li>
+<li><p>When the coordinating team asks for them, run the shared-T1 /
+shared-T2 designs after all trajectories have finished (§6.3).</p></li>
 <li><p>After local disclosure review, share the corresponding
-<strong><code>final/</code> folder</strong> with the coordinating
+<strong><code>final/</code> folders</strong> with the coordinating
 team.</p></li>
 <li><p>Do <strong>not</strong> share <code>intermediate/</code>,
 phenotype files, individual-level data, or local log files.</p></li>
@@ -484,11 +489,60 @@ required.</strong></p>
 </table>
 <p>The main comparisons are:</p>
 <ul>
-<li><strong>M4 vs M1</strong>: progression PRS beyond onset PRS</li>
-<li><strong>M5 vs M2</strong>: progression PRS beyond outcome PRS</li>
+<li><strong>M4 vs M1</strong>: progression PRS beyond onset PRS
+(co-primary)</li>
+<li><strong>M5 vs M2</strong>: progression PRS beyond outcome PRS
+(co-primary)</li>
 <li><strong>M7 vs M6</strong>: progression PRS beyond both onset and
-outcome PRS</li>
+outcome PRS (the stronger, fully adjusted confirmation)</li>
 </ul>
+<p>Each comparison in <code>model_lrt_ladder.csv</code> gives the
+likelihood-ratio test, the change in Harrell’s C
+(<code>delta_cindex</code>) with its paired standard error
+(<code>delta_cindex_se</code>, from the joint variance of the two
+C-indices on the same people), so ΔC can be pooled across sites. Stage
+03 gives ΔAUC and ΔBrier by horizon, stage 04 IDI/NRI, and stage 06 the
+paired net-benefit difference (<code>delta_net_benefit.csv</code>).</p>
+<p><strong>Optional: collider-bias-adjusted progression PRS.</strong>
+When the adjusted progression score is supplied
+(<code>--progression-adj-prs-file</code>, §4.1), the four models that
+contain the progression PRS are also fitted with the adjusted score in
+its place, and the clinical-utility outputs and the shared designs are
+repeated for it (§4.1). M0–M7 are fitted and reported as before.</p>
+<table>
+<thead>
+<tr class="header">
+<th>Model</th>
+<th>PRSs</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>M3a</td>
+<td>Adjusted progression PRS</td>
+</tr>
+<tr class="even">
+<td>M4a</td>
+<td>Onset + adjusted progression PRS</td>
+</tr>
+<tr class="odd">
+<td>M5a</td>
+<td>Outcome + adjusted progression PRS</td>
+</tr>
+<tr class="even">
+<td>M7a</td>
+<td>Onset + outcome + adjusted progression PRS</td>
+</tr>
+</tbody>
+</table>
+<p>The matching comparisons are <strong>M4a vs M1</strong>, <strong>M5a
+vs M2</strong> and <strong>M7a vs M6</strong> (likelihood-ratio tests in
+<code>model_lrt_ladder.csv</code>; ΔAUC/ΔBrier with
+<code>report_tier = progression_adj</code> in the stage-03 contrast
+tables, which also compare each adjusted model with its unadjusted
+counterpart, e.g. M5a vs M5). Kaplan–Meier and cumulative-incidence
+tables are added for the adjusted score’s quantiles
+(<code>progression_adj_Q5</code>, <code>progression_adj_Q10</code>).</p>
 <hr />
 <p><a id="section-3"></a></p>
 </div>
@@ -529,7 +583,18 @@ cd Longitudinal-PRS</code></pre>
 06_cumulative_incidence.R
 prs_risk_utils.R
 test_prs_risk_utils.R
-smoke_test.sh</code></pre>
+smoke_test.sh
+# shared-T1 / shared-T2 designs (§6.3)
+00_run_shared_designs.sh
+07_shared_t1_competing.R
+08_shared_t2_matrix.R
+prs_shared_utils.R
+make_members_file.sh      # optional (members without a run, §6.3 Notes)
+smoke_test_shared.sh
+gbmi_trajectory_biobank_gwas_names.tsv
+# exporting results (§8.1)
+consolidate_results.sh
+extract_results.sh</code></pre>
 <p>Use the exact filenames shown above.</p>
 <p><a id="section-3-3"></a></p>
 </div>
@@ -545,6 +610,10 @@ diagnosis:</p>
 <pre class="bash"><code>Rscript --vanilla test_prs_risk_utils.R</code></pre>
 <p>Repeat the smoke test after updating the pipeline, R, or major
 package versions.</p>
+<p>If you will also run the shared-T1 / shared-T2 designs (§6.3), test
+them with:</p>
+<pre class="bash"><code>bash smoke_test_shared.sh</code></pre>
+<p>which ends with <code>SHARED-DESIGN SMOKE TEST PASSED</code>.</p>
 <hr />
 <p><a id="section-4"></a></p>
 </div>
@@ -586,6 +655,27 @@ be distributed to each biobank analyst.</p>
 </ul>
 <p>Individuals missing any one of the three scores are excluded from all
 models.</p>
+<p><strong>Optional fourth file: collider-bias-adjusted progression
+PRS</strong> (<code>PRS_T1T2adj</code>), passed with
+<code>--progression-adj-prs-file</code> (§5, <code>PROG_ADJ_PRS</code>).
+Same format as the other three, same score column. It adds models
+M3a–M7a (§2). It should cover the same individuals as the other three
+scores: anyone without it is dropped from <strong>every</strong> model,
+so M0–M7 would no longer match a run without it (stage 01 prints a
+warning with the count, and <code>trajectory_attrition.csv</code> has a
+separate <code>complete_progression_adj_PRS</code> row, merged into the
+next step when fewer than <code>MIN_CELL_COUNT</code> people are
+dropped). Its sign follows the progression score unless
+<code>PRS_SIGNS</code> gives a fourth value.</p>
+<p>Setting <code>PROG_ADJ_PRS</code> is the only switch: the same jobs
+(§6.1–6.3) then also run every analysis of the adjusted score, including
+its clinical-utility outputs and a second pass of the shared designs. If
+you receive it after your runs, set it and resubmit the same jobs in the
+same order and output directories; each job reruns only what depends on
+the new file. Return the new <code>final/</code> folders in place of the
+earlier ones, never both (if 1 to <code>MIN_CELL_COUNT</code>−1 people
+lack the adjusted score, the difference between the two runs’ N would
+disclose that count).</p>
 <p><span style="color:red;"><strong>Note: Use unrelated individuals for
 PRS calculation.</strong></span></p>
 <p>The <strong>survival models likewise assume independent
@@ -610,28 +700,33 @@ biobank. </span></p>
 PRS is <strong>positively</strong> associated with its outcome. The
 pipeline reports each score’s coefficient sign
 (<code>all_coefficients.csv</code>, <code>model_comparison.csv</code>)
-and stage 01 prints a loud warning if a PRS is <em>negatively</em>
-correlated with the outcome. If your biobank’s score is reverse-oriented
-— a known allele/strand/sign-convention difference, confirmed against
-the discovery GWAS / other biobanks and <strong>not</strong> this
-sample’s outcome — correct it by setting
-<strong><code>PRS_SIGNS</code></strong> in the <a href="#section-5">Section 5</a> config block (it is passed to both Layer
-1 and Layer 2 as <code>--prs-signs</code>) and re-running:</p>
+and stage 01 prints a loud warning if a PRS’s <em>adjusted</em>
+association with the outcome is <strong>significantly negative</strong>
+(a reverse-orientation signal; a truly-null score stays quiet). If your
+biobank’s score is reverse-oriented — a known
+allele/strand/sign-convention difference, confirmed against the
+discovery GWAS / other biobanks and <strong>not</strong> this sample’s
+outcome — correct it by setting <strong><code>PRS_SIGNS</code></strong>
+in the <a href="#section-5">Section 5</a> config block (it is passed to
+both Layer 1 and Layer 2 as <code>--prs-signs</code>) and
+re-running:</p>
 <ul>
 <li><code>PRS_SIGNS</code> / <code>--prs-signs</code> takes three
 comma-separated multipliers, <code>+1</code> or <code>-1</code>, in
-<strong>onset, progression, outcome</strong> order.
-<strong><code>-1</code> flips that score; <code>+1</code> keeps
-it.</strong> Leave it empty for a correctly-oriented score (the normal
-case).</li>
+<strong>onset, progression, outcome</strong> order (plus an optional
+fourth for the adjusted progression PRS, which otherwise takes the
+progression sign). <strong><code>-1</code> flips that score;
+<code>+1</code> keeps it.</strong> Leave it empty for a
+correctly-oriented score (the normal case).</li>
 <li><code>--prs-signs=-1,-1,-1</code> — flips all three (the usual case:
 a whole-biobank reversed convention).</li>
 <li><code>--prs-signs=1,-1,1</code> — flips only progression;
 <code>--prs-signs=-1,1,1</code> — flips only onset.</li>
 </ul>
-<p>This flips the score <strong>before</strong> standardisation and
-quantile binning, so the HR direction <strong>and</strong> the
-Top/Bottom quantile groups reorient together and consistently.</p>
+<p>This flips the score <strong>before quantile binning</strong> (and
+equivalently orients the standardised score), so the HR direction
+<strong>and</strong> the Top/Bottom quantile groups reorient together
+and consistently.</p>
 <p>Do <strong>not</strong> just flip the HR in the final report: the
 quantile-keyed outputs (Top1%/Bottom1% risk tables, KM curves, absolute
 risks, percentile survival, RMST by group) are built from the score’s
@@ -842,6 +937,53 @@ it is applied in stage 01 before every downstream stage, so both Layer 1
 (including the lag re-fits) and Layer 2 (prospective re-indexing) run on
 the restricted sample.</p>
 <hr />
+<p><a id="section-4-6"></a></p>
+</div>
+<div id="death-file-shared-t1-design" class="section level2">
+<h2>4.6 Death file (shared-T1 design)</h2>
+<p><strong>Required for the shared-T1 design (§6.3)</strong>; not used
+by Sections 6.1–6.2, where death is censoring. In the shared-T1 design
+the first downstream event is one of several competing T2 diagnoses, and
+death before any of them is a further competing event that must not be
+treated as censoring.</p>
+<p>It should contain:</p>
+<ul>
+<li><code>IID</code></li>
+<li>age at death (years, same age scale as <code>diagAge</code> /
+<code>ageExit</code> in the phenotype file)</li>
+</ul>
+<p>One row per deceased participant, tab- or space-separated, with a
+header. People who are alive are simply absent. Example:</p>
+<pre class="text"><code>IID    age_death
+1001   72.4
+1007   68.9</code></pre>
+<p><strong>How it is used and what happens with limited
+information.</strong> Stage 07 joins the file on <code>IID</code> to the
+intersection cohort of the hub. A linked death counts as the DEATH event
+only when the person had no T2 event and the age at death lies within 30
+days of the exit age recorded by stage 01 (a death after a T2 diagnosis
+is ignored, because T2 came first; a death before the exit age indicates
+inconsistent follow-up and is reported in
+<code>n_death_before_exit</code> but not used as an event; a death more
+than 30 days after the exit age is outside follow-up and is reported in
+<code>n_death_after_exit</code>, also not used). The published table
+<code>death_linkage.csv</code> reports <code>n_linked</code>,
+<code>n_death_events</code>, <code>n_death_before_exit</code>,
+<code>n_death_after_exit</code>, <code>n_death_after_T2</code> and
+<code>modelled</code>. Death is modelled as a competing cause
+<strong>only when at least <code>MIN_EVENTS_DEATH</code> (default 50)
+linked deaths qualify</strong>; with fewer — including a file that links
+to nobody, or a biobank whose follow-up ends before most deaths — the
+run does not stop: death remains censoring exactly as in the main
+pipeline, the log says so, and <code>run_status.csv</code> records
+<code>death_modelled = FALSE</code>. A modelled DEATH cause gets a
+covariates-only hazard (no PRS terms), so it changes the competing-risk
+cumulative incidences but adds no PRS coefficients.</p>
+<p>If your biobank has <strong>no</strong> mortality data at all, tell
+the coordinating team before running, then run with
+<code>DEATH_FILE=&quot;&quot;</code> (see §6.3); the result is then labelled
+<code>death_modelled = FALSE</code> like any low-count run.</p>
+<hr />
 <p><a id="section-5"></a></p>
 </div>
 </div>
@@ -856,7 +998,8 @@ set -euo pipefail
 # ------------------------------------------------------------------
 # Trajectory, cohort, ancestry and PRS method
 # ------------------------------------------------------------------
-TRAIT=&quot;T1D_to_CAD&quot;      #Update based on your biobank progression phenotype name
+TRAIT=&quot;T1DtoCAD&quot;        # the GBMI trajectory_id (column 1 of gbmi_trajectory_biobank_gwas_names.tsv),
+                        # NOT a local phenotype name: the shared designs (§6.3) look for runs under this id
 COHORT=&quot;MYBIOBANK&quot;      #e.g, UKBB
 ANCESTRY=&quot;EUR&quot;          # Target ancestry
 
@@ -868,7 +1011,8 @@ DISCOVERY_ANCESTRY=&quot;MULTI&quot;
 # ------------------------------------------------------------------
 SCRIPT_DIR=&quot;/path/to/Longitudinal-PRS&quot;  # where you downloaded the github repo
 
-OUT_ROOT=&quot;/path/to/results/${TRAIT}/${ANCESTRY}/${PRS_METHOD}&quot; #Update to reflect your output directory
+RESULTS_ROOT=&quot;/path/to/results&quot;  #Update: one root for ALL trajectories; the shared designs (§6.3) read from it
+OUT_ROOT=&quot;${RESULTS_ROOT}/${TRAIT}/${ANCESTRY}/${PRS_METHOD}&quot; #default: keep this layout
 LAYER1_OUT_DIR=&quot;${OUT_ROOT}/gwas_aligned&quot; #default
 LAYER2_OUT_DIR=&quot;${OUT_ROOT}/prospective&quot; #default
 
@@ -892,6 +1036,10 @@ ONSET_PRS=&quot;/path/to/prs/${ONSET_NAME}.sscore&quot; ##note to update prefix 
 PROG_PRS=&quot;/path/to/prs/${TRAIT}.sscore&quot; ##note to update prefix or suffix for the progression PRS file (T1T2)
 OUTCOME_PRS=&quot;/path/to/prs/${OUTCOME_NAME}.sscore&quot; ##note to update prefix or suffix for the outcome PRS file (T0T2)
 
+# Optional collider-bias-adjusted progression PRS (§4.1). Leave empty if you have not been sent it.
+# Setting it is the only switch needed: every analysis of the adjusted score then runs (§6.1-6.3).
+PROG_ADJ_PRS=&quot;&quot; # e.g. &quot;/path/to/prs/${TRAIT}_adj.sscore&quot;
+
 PHENO=&quot;/path/to/pheno/pheno.txt&quot; # full path to your phenotype file
 
 # Leave empty when the covariates are stored in PHENO.
@@ -907,7 +1055,7 @@ POP_FILE=&quot;&quot;
 
 # PRS direction (§4.1). Leave EMPTY for correctly-oriented scores (the normal case). Only set this
 # if the coordinating team tells you your biobank&#39;s score is reverse-coded: three +1/-1 values in
-# ONSET,PROGRESSION,OUTCOME order, where -1 flips that score. e.g. &quot;-1,-1,-1&quot; flips all three,
+# ONSET,PROGRESSION,OUTCOME order (optional 4th: the adjusted progression PRS), where -1 flips that score. e.g. &quot;-1,-1,-1&quot; flips all three,
 # &quot;1,-1,1&quot; flips only progression. This is a PRESPECIFIED correction — do NOT set it from your own
 # sample&#39;s PRS–outcome correlation (leakage).
 PRS_SIGNS=&quot;&quot;
@@ -918,7 +1066,7 @@ PRS_SIGNS=&quot;&quot;
 STATUS_COL=&quot;secondEvent&quot;            #status of T2 (0/1)
 SEX_COL=&quot;sex&quot;                     
 PRS_SCORE_COL=&quot;SCORE1_SUM&quot;
-RECRUIT_AGE_COL=&quot;age_at_recruitment&quot; #note this is age note Date 
+RECRUIT_AGE_COL=&quot;age_at_recruitment&quot; # an AGE (years), not a date
 
 COVARIATES=&quot;sex,PC1,PC2,PC3,PC4,PC5,PC6,PC7,PC8,PC9,PC10,birthyear&quot;  #same as GWAS; don&#39;t include age at T1 here
 
@@ -970,7 +1118,7 @@ LAYER2_LAG_DAYS=&quot;0&quot;
 
 # Optional delay applied only to incident T1 cases in Layer 2.
 # Keep 0 for the primary prospective analysis.
-INCIDENT_LAG_DAYS=&quot;0&quot;
+INCIDENT_LAG_DAYS=&quot;0&quot;   # a non-zero value (or PROSPECTIVE_T1=&quot;incident&quot;) makes a sensitivity run: see §8 &quot;Combining runs&quot;
 
 # Which T1 states enter Layer 2. KEEP &quot;both&quot; for the primary prospective analysis.
 #   both     - (default) prevalent T1 (T1 before recruitment) is kept alongside incident
@@ -984,12 +1132,18 @@ INCIDENT_LAG_DAYS=&quot;0&quot;
 PROSPECTIVE_T1=&quot;both&quot;
 
 # ------------------------------------------------------------------
-# Evaluation and disclosure settings [keep as default]
+# Evaluation and disclosure settings [keep as default, except MIN_CELL_COUNT]
 # ------------------------------------------------------------------
 TIME_POINTS=&quot;1,2,5,10,15,20,25,30,35&quot;
 
 MIN_EVENTS_TOTAL=&quot;50&quot;
+# Smallest non-zero count that may be published or derived (counts 1..MIN_CELL_COUNT-1 are
+# suppressed). Set it to your biobank&#39;s rule: &quot;no count of 1 to 20&quot; (All of Us, BBJ) =&gt; 21.
 MIN_CELL_COUNT=&quot;10&quot;
+# 0 keeps every figure private (strict sites, e.g. All of Us / BBJ: MIN_CELL_COUNT=&quot;21&quot;, PUBLISH_FIGURES=&quot;0&quot;).
+PUBLISH_FIGURES=&quot;1&quot;
+# 1 = a resubmitted job skips stages already completed with identical inputs, scripts and settings.
+SKIP_EXISTING=&quot;1&quot;
 
 PRS_QUANTILES=&quot;5,10&quot;
 PRS_EXTREMES=&quot;1,2,5,10,20&quot;
@@ -1013,6 +1167,11 @@ fi
 PRS_SIGNS_ARGS=()
 if [[ -n &quot;$PRS_SIGNS&quot; ]]; then
   PRS_SIGNS_ARGS=(--prs-signs=&quot;$PRS_SIGNS&quot;)
+fi
+
+PROG_ADJ_ARGS=()
+if [[ -n &quot;$PROG_ADJ_PRS&quot; ]]; then
+  PROG_ADJ_ARGS=(--progression-adj-prs-file=&quot;$PROG_ADJ_PRS&quot;)
 fi
 
 LAYER1_RECRUIT_ARGS=()
@@ -1041,6 +1200,7 @@ TIME_EXIT_COL=&quot;secondTime&quot;</code></pre>
   --onset-prs-file=&quot;$ONSET_PRS&quot; \
   --progression-prs-file=&quot;$PROG_PRS&quot; \
   --outcome-prs-file=&quot;$OUTCOME_PRS&quot; \
+  ${PROG_ADJ_ARGS[@]+&quot;${PROG_ADJ_ARGS[@]}&quot;} \
   --pheno-file=&quot;$PHENO&quot; \
   ${COV_FILE_ARGS[@]+&quot;${COV_FILE_ARGS[@]}&quot;} \
   ${POP_FILE_ARGS[@]+&quot;${POP_FILE_ARGS[@]}&quot;} \
@@ -1063,6 +1223,8 @@ TIME_EXIT_COL=&quot;secondTime&quot;</code></pre>
   --prs-quantiles=&quot;$PRS_QUANTILES&quot; \
   --prs-extremes=&quot;$PRS_EXTREMES&quot; \
   --use_supported_times=&quot;$USE_SUPPORTED_TIMES&quot; \
+  --publish-figures=&quot;$PUBLISH_FIGURES&quot; \
+  --skip-existing=&quot;$SKIP_EXISTING&quot; \
   --run-tests=&quot;$RUN_TESTS&quot;</code></pre>
 <p>Layer 1 is the primary GWAS-aligned analysis and includes the
 requested washout sensitivity analyses.</p>
@@ -1083,6 +1245,7 @@ fi</code></pre>
   --onset-prs-file=&quot;$ONSET_PRS&quot; \
   --progression-prs-file=&quot;$PROG_PRS&quot; \
   --outcome-prs-file=&quot;$OUTCOME_PRS&quot; \
+  ${PROG_ADJ_ARGS[@]+&quot;${PROG_ADJ_ARGS[@]}&quot;} \
   --pheno-file=&quot;$PHENO&quot; \
   ${COV_FILE_ARGS[@]+&quot;${COV_FILE_ARGS[@]}&quot;} \
   ${POP_FILE_ARGS[@]+&quot;${POP_FILE_ARGS[@]}&quot;} \
@@ -1108,11 +1271,203 @@ fi</code></pre>
   --prs-quantiles=&quot;$PRS_QUANTILES&quot; \
   --prs-extremes=&quot;$PRS_EXTREMES&quot; \
   --use_supported_times=&quot;$USE_SUPPORTED_TIMES&quot; \
+  --publish-figures=&quot;$PUBLISH_FIGURES&quot; \
+  --skip-existing=&quot;$SKIP_EXISTING&quot; \
   --run-tests=&quot;$RUN_TESTS&quot;</code></pre>
+<p>If <code>RECRUIT</code> is empty, leave this section out of the job
+script: the check above stops the job with an error by design, which
+would mark the whole job (including a finished Layer 1) as failed.</p>
 <p>Layer 1 and Layer 2 must be run separately and returned as separate
 folders.</p>
 <p>When recruitment age is unavailable, run Layer 1 only and notify the
 coordinating team.</p>
+<hr />
+<p><a id="section-6-3"></a></p>
+</div>
+<div id="shared-t1-and-shared-t2-designs-after-the-per-trajectory-runs" class="section level2">
+<h2>6.3 Shared-T1 and shared-T2 designs (after the per-trajectory
+runs)</h2>
+<p>These two designs combine the runs of several trajectories that share
+one disease. They need <strong>no extra input files</strong>: the driver
+finds the member runs of Sections 6.1 / 6.2 under
+<code>$RESULTS_ROOT</code> and reads each member’s fitted models,
+analysis data and PRS files from that run. Run them after Sections 6.1
+and 6.2 have finished for the trajectories of the hub, and keep the
+members’ <code>intermediate/</code> folders until then.</p>
+<table>
+<colgroup>
+<col width="25%" />
+<col width="25%" />
+<col width="25%" />
+<col width="25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>design</th>
+<th>hub = the shared disease</th>
+<th>members found under <code>$RESULTS_ROOT</code></th>
+<th>question</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>shared_t1</code></td>
+<td>one index disease T1: <code>T2D</code>, <code>HYPTENSESS</code>,
+<code>T1D</code>, <code>COPD</code>, <code>ASTHMA</code></td>
+<td>every run <code>&lt;HUB&gt;to&lt;T2&gt;</code>
+(e.g. <code>T2DtoCAD</code>, <code>T2DtoHEARTFAIL</code>, …)</td>
+<td>among people with T1, do the outcome and progression PRS predict
+<strong>which</strong> downstream event comes first?</td>
+</tr>
+<tr class="even">
+<td><code>shared_t2</code></td>
+<td>one outcome T2: <code>HEARTFAIL</code>, <code>CAD</code>,
+<code>CARDARR</code>, <code>NEUROPATHY</code>,
+<code>RETINOPATHY</code></td>
+<td>every run <code>&lt;T1&gt;to&lt;HUB&gt;</code>
+(e.g. <code>CADtoHEARTFAIL</code>, <code>T2DtoHEARTFAIL</code>, …)</td>
+<td>does the <strong>matched</strong> progression PRS (T1 → T2) add to
+the progression PRSs of the other T1s for the same T2?</td>
+</tr>
+</tbody>
+</table>
+<p>These hubs are every T1 / T2 with at least two trajectories in <a href="gbmi_trajectory_biobank_gwas_names.tsv"><code>gbmi_trajectory_biobank_gwas_names.tsv</code></a>.
+Run a hub only if you ran at least two of its trajectories, and only the
+hubs the coordinating team asks for. Each hub is run once per layer: one
+job = one design × one hub × one layer.</p>
+<p><strong>Job script.</strong> Copy the Section 5 block, then append
+the block below and change the first three lines per job.</p>
+<pre class="bash"><code># ------------------------------------------------------------------
+# Shared design: which job to run  [CHANGE THESE THREE LINES PER JOB]
+# ------------------------------------------------------------------
+SHARED_DESIGN=&quot;shared_t1&quot;   # shared_t1 (one T1 -&gt; several T2) or shared_t2 (several T1 -&gt; one T2)
+SHARED_HUB=&quot;T2D&quot;            # the shared disease: a T1 for shared_t1, a T2 for shared_t2 (table above)
+SHARED_LAYER=&quot;1&quot;            # 1 = the Layer 1 runs of §6.1, 2 = the Layer 2 runs of §6.2
+
+# Death file (§4.6; used by shared_t1 only). Set DEATH_FILE=&quot;&quot; only if your biobank has no
+# mortality data and the coordinating team has been told.
+DEATH_FILE=&quot;/path/to/death/death.txt&quot;
+DEATH_AGE_COL=&quot;age_death&quot;   # age at death, same age scale as the phenotype file
+
+bash &quot;$SCRIPT_DIR/00_run_shared_designs.sh&quot; \
+  --design=&quot;$SHARED_DESIGN&quot; \
+  --hub=&quot;$SHARED_HUB&quot; \
+  --layer=&quot;$SHARED_LAYER&quot; \
+  --incident-lag-days=&quot;$INCIDENT_LAG_DAYS&quot; \
+  --results-root=&quot;$RESULTS_ROOT&quot; \
+  --script-dir=&quot;$SCRIPT_DIR&quot; \
+  --cohort=&quot;$COHORT&quot; \
+  --ancestry=&quot;$ANCESTRY&quot; \
+  --prs-method=&quot;$PRS_METHOD&quot; \
+  --prs-score-col=&quot;$PRS_SCORE_COL&quot; \
+  --death-file=&quot;$DEATH_FILE&quot; \
+  --death-age-col=&quot;$DEATH_AGE_COL&quot; \
+  --min-cell-count=&quot;$MIN_CELL_COUNT&quot; \
+  --publish-figures=&quot;$PUBLISH_FIGURES&quot; \
+  --run-tests=&quot;$RUN_TESTS&quot;</code></pre>
+<p>To submit every job at once, loop over <code>design:hub:layer</code>
+triples and set the three variables before the command,
+e.g. <code>for job in shared_t1:T2D:1 shared_t1:T2D:2 shared_t2:HEARTFAIL:1 shared_t2:HEARTFAIL:2; do IFS=: read -r SHARED_DESIGN SHARED_HUB SHARED_LAYER &lt;&lt;&lt; &quot;$job&quot;; bash ...; done</code>.</p>
+<p><strong>What the job prints and writes.</strong> It lists the members
+it found and which progression scores it will use, runs the design on
+the original progression PRS and then, when every member was run with
+<code>PROG_ADJ_PRS</code> (§4.1), again on the collider-bias-adjusted
+progression PRS. The last line is <code>RUN COMPLETE: yes</code>.
+Outputs go to
+<code>$RESULTS_ROOT/&lt;SHARED_DESIGN&gt;/&lt;SHARED_HUB&gt;/$ANCESTRY/$PRS_METHOD/gwas_aligned/</code>
+(Layer 1) or <code>.../prospective/</code> (Layer 2), with
+<code>final/</code> (shareable) and <code>intermediate/</code>
+(private). File prefix:
+<code>&lt;COHORT&gt;_&lt;ANCESTRY&gt;_&lt;PRS_METHOD&gt;_sharedT1_&lt;HUB&gt;[_prospective]_07_shared_t1_</code>
+(shared T2: <code>..._sharedT2_&lt;HUB&gt;..._08_shared_t2_</code>); the
+adjusted-score files have <code>_progadj</code> before the stage
+number.</p>
+<p><strong>What each design reports.</strong></p>
+<ul>
+<li><code>shared_t1</code>: the cohort is the people with T1 who are
+free of <strong>every</strong> member T2 at the index (the intersection
+of the member cohorts); the first T2 to occur is the event type, the
+others compete (same-day ties between two T2 types are dropped and
+counted). One cause-specific Cox model per T2 for a ladder of models: C0
+covariates; C1/C2 the matched outcome and progression PRS of that T2; C3
+all outcome PRS; <strong>C4 all outcome + all progression PRS (primary
+comparison C4 vs C3)</strong>; C5 adds the onset PRS. Outputs: per-cause
+and joint likelihood-ratio tests, the matched-vs-cross coefficient
+matrix with an Outcome-specific / Mixed / Shared / Null classification,
+competing-risk AUC and Brier score with paired contrasts, calibration
+against Aalen–Johansen cumulative incidence, top-1 next-event accuracy,
+and how each progression PRS shifts the relative probabilities of the
+next event. A T2 with fewer than 50 first events keeps its competing
+role with a covariates-only hazard. Death is a competing cause when at
+least 50 linked deaths qualify (§4.6); otherwise it stays censoring and
+<code>death_modelled = FALSE</code> is recorded.</li>
+<li><code>shared_t2</code>: within each T1 cohort (that member’s own
+analysis data) it fits S0 covariates, S1 + outcome PRS (= M2), S2 +
+matched progression PRS (= M5; S2 vs S1 reproduces M5 vs M2 exactly), S3
++ all progression PRSs of the hub, S4 + the other T1s’ (cross)
+progression PRSs only, and each cross PRS alone. Primary test: S3 vs S4
+(matched beyond cross); S3 vs S2 is cross beyond matched. It also pools
+the matched effect across T1 cohorts; because one person can be in
+several cohorts, <code>heterogeneity.csv</code> gives an overlap-robust
+pooled estimate (<code>*_GLS</code> columns) and withholds the
+random-effects interval and p-value. The cross scores are read from the
+members’ progression <code>.sscore</code> files, at the paths recorded
+in their runs.</li>
+</ul>
+<p><strong>Notes.</strong></p>
+<ul>
+<li><strong>Which runs are members.</strong> A trajectory counts when
+<code>$RESULTS_ROOT/&lt;trajectory&gt;/$ANCESTRY/$PRS_METHOD/&lt;gwas_aligned|prospective&gt;/intermediate/</code>
+holds its stage-01 files
+<code>*_01_fit_models_{fitted_models,data_processed}.rds</code>, i.e. a
+run of §6.1 / §6.2 made with <code>TRAIT</code> = the GBMI trajectory
+id. The published <code>final/</code> tables are not enough. To leave a
+member out, or when a member was run under another <code>TRAIT</code>
+name, list the members yourself in a tab-separated file with a header
+line <code>trajectory</code> (plus a column <code>trait</code> for the
+other name) and add <code>--members-file=FILE</code>.</li>
+<li><strong>PRS files.</strong> <code>shared_t2</code> reads every
+member’s progression <code>.sscore</code> (and, for the adjusted pass,
+the adjusted <code>.sscore</code>) from the path recorded in the
+member’s run; if the files have moved since, the job stops and names
+them. Directions follow each member’s run (<code>PRS_SIGNS</code>).</li>
+<li><strong>Layer 2 sensitivity runs.</strong>
+<code>--incident-lag-days</code> selects the Layer 2 member runs made
+with the same <code>INCIDENT_LAG_DAYS</code> (0 = the primary runs; with
+a lag the files carry <code>_incidentLag&lt;N&gt;d</code>); Layer 1 jobs
+ignore it. The Layer 1 lag sweep is not used: the competing-risk models
+have no delayed entry.</li>
+<li><strong>Original and adjusted passes describe the same
+people.</strong> In <code>shared_t2</code> both passes drop anyone
+lacking either progression score of any member, so their cohort sizes
+cannot differ by a small count.</li>
+<li><code>stage01_crosscheck.csv</code> compares the estimates with the
+members’ own stage-01 results (<code>shared_t2</code>: S2 vs S1 equals
+M5 vs M2 whenever every member has all cross scores, reported in
+<code>prs_consistency.csv</code>; <code>shared_t1</code>: matched
+effects are close, differing only because the shared cohort counts first
+events). <code>run_status.csv</code> also lists causes with fewer than 5
+events per parameter, whose estimates are low-powered.</li>
+<li><strong>Disclosure.</strong> <code>final/</code> is allowlisted and
+controlled with the rules of §8 at <code>MIN_CELL_COUNT</code>: a cause
+with 1 to T-1 first events has every statistic and count withheld (and
+so do the totals it could be recovered from), the cohort N is withheld
+if it differs from a member’s own N by 1 to T-1, calibration deciles are
+merged, cumulative incidences, top-1 tables and attrition are gated, and
+<code>PUBLISH_FIGURES=&quot;0&quot;</code> keeps the figures private.</li>
+<li><strong>Members without a run (advanced).</strong> The driver can
+fit stage 01 itself for a member whose run is missing, from that
+member’s input files (columns
+<code>onset_prs progression_prs outcome_prs pheno</code> in the members
+file, drafted with <code>make_members_file.sh</code>) and the stage-01
+settings in <code>--stage01-args</code>; the fits go to
+<code>&lt;out-dir&gt;/members/</code>, never into the per-trajectory
+tree. See <code>bash 00_run_shared_designs.sh --help</code>. Do not
+share <code>members/</code>.</li>
+<li>The installation test for these designs is
+<code>bash smoke_test_shared.sh</code> (ends with
+<code>SHARED-DESIGN SMOKE TEST PASSED</code>).</li>
+</ul>
 <hr />
 <p><a id="section-7"></a></p>
 </div>
@@ -1122,10 +1477,15 @@ coordinating team.</p>
 <p>Before sharing results, confirm:</p>
 <ul>
 <li>the compute job exit status is 0;</li>
-<li>the job output ends with <code>RUN COMPLETE: yes</code>;</li>
+<li>the job output contains <code>RUN COMPLETE: yes</code> near the end
+(with the adjusted progression PRS, the line above it reads
+<code>Adjusted progression PRS: M4avsM1 ✓  M5avsM2 ✓  M7avsM6 ✓</code>);</li>
 <li>the <code>final/</code> folder exists;</li>
 <li>no error is reported in the job output;</li>
-<li>the requested Layer 1 lag analyses completed;</li>
+<li>the requested Layer 1 lag analyses completed:
+<code>lag_sensitivity_summary.csv</code> has a row for each lag (a lag
+whose refit failed, e.g. too few events after the washout, is reported
+in the job output and left out);</li>
 <li>for Layer 2, <code>recruit_coverage_pct</code> in
 <code>final_analysis_timing_qc.csv</code> is high (§4.4) — a low value
 means the results describe only the individuals who had a recruitment
@@ -1154,11 +1514,17 @@ intermediate/</code></pre>
 <pre class="text"><code>$LAYER1_OUT_DIR/final/</code></pre>
 <p>For Layer 2, share:</p>
 <pre class="text"><code>$LAYER2_OUT_DIR/final/</code></pre>
-<p>Send the two folders separately to the coordinating team after local
+<p>If shared-T1 / shared-T2 designs were run (§6.3), also share each
+design’s <code>final/</code> folder:</p>
+<pre class="text"><code>$RESULTS_ROOT/shared_t1/&lt;HUB&gt;/&lt;ANCESTRY&gt;/&lt;PRS_METHOD&gt;/&lt;mode&gt;/final/
+$RESULTS_ROOT/shared_t2/&lt;HUB&gt;/&lt;ANCESTRY&gt;/&lt;PRS_METHOD&gt;/&lt;mode&gt;/final/</code></pre>
+<p>Send the folders separately to the coordinating team after local
 disclosure review.</p>
 <p>Do not share:</p>
 <ul>
 <li><code>intermediate/</code></li>
+<li><code>members/</code> and <code>members_progadj/</code> under a
+shared-design output folder (the driver’s own stage-01 re-fits)</li>
 <li>phenotype files</li>
 <li>PRS files</li>
 <li>participant-level data</li>
@@ -1168,7 +1534,270 @@ troubleshooting</li>
 </ul>
 <p>The <code>final/</code> folder contains the aggregate outputs and run
 information needed by the coordinating team.</p>
+<div id="disclosure-control-in-final-v1.0.1-rc5-shared-designs-v1.3.0" class="section level3">
+<h3>Disclosure control in <code>final/</code> (v1.0.1-rc5; shared
+designs v1.3.0)</h3>
+<p><code>MIN_CELL_COUNT</code> (T) is the smallest non-zero count that
+may appear in, or be derived from, <code>final/</code>. Counts of 1 to
+T-1 are suppressed and 0 is allowed. If your rule is “no count of 1 to
+20”, set <code>MIN_CELL_COUNT=&quot;21&quot;</code>, not 20.</p>
+<p>Stages 01–06 and the shared-design stages 07–08 apply these rules
+before anything is copied to <code>final/</code>:</p>
+<table>
+<colgroup>
+<col width="50%" />
+<col width="50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Rule</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>G — group gate</td>
+<td>No statistic is published for a subgroup (PRS quantile or extreme
+group, calibration group, stratum, high- or low-risk group) unless the
+group has at least T people and its cumulative events up to the reported
+time are 0 or at least T. For a median or percentile time, the reported
+time and its confidence limits are checked too. This stops risk × N, (1
+− survival) × N or a standard error from revealing a small event
+count.</td>
+</tr>
+<tr class="even">
+<td>P — partition</td>
+<td>The groups of one scheme add up to the cohort, so if one group fails
+at a time point, every group of that scheme is blanked at that time
+point. Calibration instead merges adjacent risk groups until each
+passes.</td>
+</tr>
+<tr class="odd">
+<td>D — differences</td>
+<td>A published count may not differ from a neighbouring published count
+by 1 to T-1. This covers consecutive time points, neighbouring published
+decision-curve thresholds (per model and horizon) and any two nested
+decision-curve groups of different horizons or models (a person’s
+predicted risk rises with the horizon, and each row gives its group size
+exactly), attrition steps (people, events and non-events),
+lag-sensitivity rows, and the clinical model’s sample against the core
+model’s.</td>
+</tr>
+<tr class="even">
+<td>I — intervals and nested groups</td>
+<td>A PRS grouping scheme is published at a horizon only if, for every
+group, the events, censorings and risk-set exits since
+<strong>every</strong> earlier horizon published by any scheme on the
+same score are each 0 or at least T; otherwise risk(h) − risk(h₀) times
+N would recover a small count (Top 20% and quintile Q5 are the same
+people, so a difference can pair two schemes). The same check is applied
+to the band between nested groups on one score (e.g. Bottom 5% inside
+Bottom 10%, the 5–10% band), and the whole cohort is checked as one
+group. Whole-follow-up totals (log-rank tests, incidence rates) count as
+a final horizon. Stage 02 takes the decisions once
+(<code>scheme_horizon_gate.csv</code>, published) and stages 03–06 reuse
+them, so differences across stages are covered. At a horizon where the
+whole cohort is withheld, stage 03 scores nothing (no AUC, Brier score
+or integrated metric uses it), stage 04 publishes no IDI/NRI, stage 05
+blanks the observed and mean predicted risk (O, E, O/E, CIL), and the QC
+tables blank censoring survival and decision-curve “treat all”: with no
+censoring before the horizon, AUC × cases × controls, the null-model
+Brier score F(1 − F) and mean predicted risks split by event status each
+give the cohort’s events back. Calibration deciles (stages 05, 07) and
+the Aalen–Johansen CIFs (stage 07) get the same check across horizons,
+on the blocks of people that two horizons’ groupings share (and on
+deciles that are nearly the same people). In stage 07 the
+whole-follow-up totals per cause (first-event distribution, cohort
+summary) count as a final horizon, so a cause’s CIF is withdrawn at its
+last horizons while its later events, or everyone else’s later exits,
+are 1 to T-1. Stage 07 scores and reports per-decile probabilities only
+at horizons where every modelled cause’s CIF is published, and evaluates
+top-1 prediction only where every T2 cause’s CIF is published and the
+people censored by and after the horizon are 0 or at least T (otherwise
+the top-1 tables are a one-row <code>horizon_gate</code> placeholder);
+its top-1 tables are also checked across horizons and between the
+event-only and event-free definitions (a cell of one minus the same cell
+of the other counts people). Censoring survival in
+<code>horizon_audit.csv</code> is shown only where the censored by the
+horizon, between shown horizons and after the last are 0 or at least
+T.</td>
+</tr>
+<tr class="odd">
+<td>E — excluded people</td>
+<td>When a table is computed on part of the cohort (people missing a
+clinical covariate, or a T1-status stratum without follow-up to the
+horizon), the cohort’s counts minus the table’s would describe the
+people left out. Their number, events by the horizon, non-events, number
+still at risk, events after the horizon and events between published
+horizons must each be 0 or at least T, for them and for the analysed
+part; otherwise the subset-based results at that horizon (stage 04
+IDI/NRI, stage 05 observed risk and groups, stage 06 decision curves and
+paired net-benefit differences) are withheld
+(<code>excluded_set</code>), and the up/down reclassification counts are
+never published for a subset.</td>
+</tr>
+<tr class="even">
+<td>F — figures</td>
+<td>The main pipeline publishes only two whole-cohort figures (stage-03
+AUC over time and prediction error) and no group curves. The shared
+designs draw group figures from the gated tables only.
+<code>PUBLISH_FIGURES=&quot;0&quot;</code> keeps every figure private. The
+per-person reclassification scatter is never published.</td>
+</tr>
+</tbody>
+</table>
+<p>Suppressed values are left blank. Rows are kept, with
+<code>minimum_cell_count_pass = FALSE</code> and a
+<code>suppression_reason</code> (<code>group_n</code>,
+<code>group_events</code>, <code>partition</code>, <code>n_risk</code>,
+<code>threshold_difference</code>, <code>horizon_gate</code>,
+<code>time_vs_horizons</code>, …; see the table below). A table whose
+every row is suppressed is published as a one-row placeholder
+(<code>all_rows_suppressed</code>).</p>
+<p>Expect a lot of blanks, more so at <code>MIN_CELL_COUNT=&quot;21&quot;</code>:
+the 1%, 2% and usually the 5% extreme groups; the earliest horizons (1–2
+years, where few events and few censorings have accumulated) and the
+late ones (≥20 years, sparse follow-up); and occasionally a scheme at a
+single middle horizon (<code>interval_counts</code>). On MGB Biobank
+T2D→CAD (6,648 people, 1,081 events): at
+<code>MIN_CELL_COUNT=&quot;10&quot;</code> the quintile tables are published at
+about 5–15 years (some also at 1 or 2 years) and the decile tables at
+5–15 years for most scores; at <code>MIN_CELL_COUNT=&quot;21&quot;</code> the
+quintiles at 5 (and 10) years and the deciles at no more than one
+horizon. Whole-follow-up totals (log-rank tests, incidence rates) are
+published for every quintile and decile scheme. Stage 03 AUC and Brier
+score cover the horizons where the whole cohort passes (on MGB Biobank
+1–20 years; 25 years is dropped). With clinical covariates, the stage 04
+and 06 results of a clinical model can be withheld at horizons where the
+people missing a covariate have few events (rule E). Smaller cohorts
+lose more. <code>scheme_horizon_gate.csv</code> lists every scheme ×
+horizon decision (<code>horizon = Inf</code> stands for the whole
+follow-up: log-rank tests, incidence rates; <code>pass = TRUE</code> at
+a horizon beyond follow-up only means “not blocked” — there is no
+estimate there). In the wide <code>risk_table_&lt;scheme&gt;.csv</code>
+of stage 06, <code>minimum_cell_count_pass = FALSE</code> on a row means
+that at least one horizon of that row is withheld; the other horizons
+keep their values.</p>
+<table>
+<colgroup>
+<col width="50%" />
+<col width="50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th><code>suppression_reason</code></th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>group_n</code></td>
+<td>a group has fewer than T people</td>
+</tr>
+<tr class="even">
+<td><code>group_events</code></td>
+<td>a group has 1 to T-1 events (or non-events) by the reported
+time</td>
+</tr>
+<tr class="odd">
+<td><code>partition</code></td>
+<td>another group of the same scheme failed at that time (rule P)</td>
+</tr>
+<tr class="even">
+<td><code>n_risk</code></td>
+<td>fewer than T people still at risk</td>
+</tr>
+<tr class="odd">
+<td><code>time_events</code></td>
+<td>the events by a reported median/percentile time (or its CI limit)
+are 1 to T-1</td>
+</tr>
+<tr class="even">
+<td><code>horizon_gate</code></td>
+<td>rule I: the scheme is not published at this horizon (see
+<code>scheme_horizon_gate.csv</code>)</td>
+</tr>
+<tr class="odd">
+<td><code>time_vs_horizons</code></td>
+<td>a reported time sits 1 to T-1 events or censorings away from a
+published horizon</td>
+</tr>
+<tr class="even">
+<td><code>threshold_difference</code></td>
+<td>the high-risk group at this decision-curve threshold differs from a
+neighbouring published threshold’s by 1 to T-1 people, events or
+non-events</td>
+</tr>
+<tr class="odd">
+<td><code>horizon_difference</code></td>
+<td>decision curves: this threshold’s high-risk group contains, or is
+contained in, a published group of another horizon or another model, and
+the band between them has 1 to T-1 people, events or non-events</td>
+</tr>
+<tr class="even">
+<td><code>net_benefit_row_withheld</code></td>
+<td><code>clinical_utility_metrics.csv</code>: the
+<code>net_benefit.csv</code> row of the same model, horizon and
+threshold is withheld</td>
+</tr>
+<tr class="odd">
+<td><code>model_row_withheld</code></td>
+<td><code>delta_net_benefit.csv</code>: one of the two models’
+<code>net_benefit.csv</code> rows at this horizon and threshold is
+withheld</td>
+</tr>
+<tr class="even">
+<td><code>reclass_cell</code>, <code>unsupported</code>,
+<code>complement_counts</code></td>
+<td>a reclassification cell, the number without a supported prediction,
+or a complement (e.g. N minus the shown groups) would be 1 to T-1</td>
+</tr>
+<tr class="odd">
+<td><code>excluded_set</code></td>
+<td>rule E: the people left out of a subset-based table (no prediction,
+missing clinical covariate) have 1 to T-1 events, non-events or people
+at risk by, after or between horizons</td>
+</tr>
+<tr class="even">
+<td><code>small_cell</code>, <code>difference_to_member_run</code></td>
+<td>shared designs: a per-cause count, or its difference to the member’s
+own stage-01 count, is 1 to T-1</td>
+</tr>
+<tr class="odd">
+<td><code>all_rows_suppressed</code></td>
+<td>the whole table was withheld</td>
+</tr>
+<tr class="even">
+<td>in <code>scheme_horizon_gate.csv</code>:
+<code>interval_counts</code>, <code>interval_counts_to_end</code>,
+<code>*_nested_band</code></td>
+<td>events, censorings or exits since the previous published horizon (or
+after the last one, for the totals), or in the band between two nested
+groups, are 1 to T-1</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Combining runs.</strong> The rules work within one run. A
+Layer 2 run with <code>INCIDENT_LAG_DAYS</code> &gt; 0 or
+<code>PROSPECTIVE_T1=&quot;incident&quot;</code> is a <em>sensitivity</em> run of
+the primary Layer 2 run (<code>run_type,sensitivity</code> in
+<code>run_configuration.csv</code>; the job output warns): its tables
+differ from the primary run’s by the people it leaves out, which can be
+fewer than T and is not checked across runs. Return it only if the
+coordinating team asks for it, after checking those differences (strict
+sites: do not return it). The same applies to returning both an
+adjusted-score run and an earlier run without it (§4.1). Remaining
+approximate differences (Kaplan–Meier-based calibration and risks of
+groups that are not nested) give only approximations, not exact
+counts.</p>
+<p><code>consistency_checks.csv</code> /
+<code>prs_consistency.csv</code> of the shared designs report, per
+member, <code>progression_adj_fitted</code>: <code>not_fitted</code>,
+<code>fitted_complete</code>, or <code>fitted_people_dropped</code>
+(some people lacked the adjusted score and are missing from the shared
+cohort).</p>
 <p><a id="section-8-1"></a></p>
+</div>
 <div id="consolidating-results-into-a-single-export-optional" class="section level2">
 <h2>8.1 Consolidating results into a single export (optional)</h2>
 <p>If your environment reviews every exported file by hand (e.g. a
@@ -1181,14 +1810,14 @@ and refuses to write if any table still carries a per-individual ID
 column.</p>
 <p>Point <code>--results-root</code> at the top-level folder that holds
 all your run output directories (it finds every <code>final/</code> at
-any depth, so all trajectories × both layers collapse into one
-file):</p>
+any depth, so all trajectories × both layers collapse into one file; the
+shared designs’ <code>members/</code> re-fit folders are skipped):</p>
 <pre class="bash"><code># one compressed archive of every run&#39;s final/ outputs
-bash &quot;$SCRIPT_DIR/consolidate_results.sh&quot; --results-root=/path/to/results --cohort=&quot;$COHORT&quot;
-#   -&gt; /path/to/results/consolidated_prs_results_&lt;COHORT&gt;.tar.gz   (export just this one file)
+bash &quot;$SCRIPT_DIR/consolidate_results.sh&quot; --results-root=&quot;$RESULTS_ROOT&quot; --cohort=&quot;$COHORT&quot;
+#   -&gt; $RESULTS_ROOT/consolidated_prs_results_&lt;COHORT&gt;.tar.gz   (export just this one file)
 
 # if the sandbox only allows plain-text exports, produce one readable .txt instead:
-bash &quot;$SCRIPT_DIR/consolidate_results.sh&quot; --results-root=/path/to/results --cohort=&quot;$COHORT&quot; --format=text</code></pre>
+bash &quot;$SCRIPT_DIR/consolidate_results.sh&quot; --results-root=&quot;$RESULTS_ROOT&quot; --cohort=&quot;$COHORT&quot; --format=text</code></pre>
 <p>The artifact carries a <code>README.txt</code> and a
 <code>MANIFEST.tsv</code> (per-table sha256, size, row count) inside it.
 Figures (<code>.png</code>) are excluded by default; add
@@ -1199,7 +1828,7 @@ restores the
 <code>&lt;trajectory&gt;/&lt;ancestry&gt;/&lt;method&gt;/&lt;layer&gt;/</code>
 tree, and verifies every table against the manifest:</p>
 <pre class="bash"><code>bash &quot;$SCRIPT_DIR/extract_results.sh&quot; --input=consolidated_prs_results_&lt;COHORT&gt;.tar.gz
-#   -&gt; consolidated_prs_results_&lt;COHORT&gt;_extracted/ ...   (reports &quot;N OK, 0 mismatched, 0 missing&quot;)</code></pre>
+#   -&gt; &lt;folder of the input file&gt;/consolidated_prs_results_&lt;COHORT&gt;_extracted/   (reports &quot;N OK, 0 mismatched, 0 missing&quot;)</code></pre>
 <p>Run <code>--help</code> on either script for all options.</p>
 <hr />
 <p><a id="section-9"></a></p>
@@ -1313,8 +1942,9 @@ estimable, and the run completes.</td>
 special characters</td>
 </tr>
 <tr class="even">
-<td>A PRS looks protective (HR&lt;1) / stage 01 warns it is
-<strong>negatively correlated with the outcome</strong></td>
+<td>A PRS looks protective (HR&lt;1) / stage 01 warns of a
+<strong>significantly negative adjusted association with the
+outcome</strong></td>
 <td>The score is reverse-oriented for this biobank. Re-run with a
 <strong>prespecified</strong> sign via <code>--prs-signs</code> (three
 <code>+1</code>/<code>-1</code> values in onset,progression,outcome
@@ -1325,6 +1955,20 @@ Top/Bottom quantiles together; LRT/c-index/AUC/calibration are
 unchanged. Do <strong>not</strong> post-hoc flip only the HR, and do
 <strong>not</strong> flip based on the in-sample outcome correlation
 (leakage). See §4.1.</td>
+</tr>
+<tr class="odd">
+<td>Job crashed or was killed (time limit, node failure)</td>
+<td>Resubmit the identical job. Stages that already finished are skipped
+(<code>↷ stage NN … skipped</code>) and the rest rerun; keep
+<code>intermediate/</code>. Use <code>SKIP_EXISTING=&quot;0&quot;</code> to force
+a full rerun.</td>
+</tr>
+<tr class="even">
+<td>A lag-sensitivity refit fails</td>
+<td>Reported as <code>⚠ lag N run failed</code> with the tail of its
+log; the run continues and that lag is left out of
+<code>lag_sensitivity_summary.csv</code>. Usually too few events after
+the washout.</td>
 </tr>
 <tr class="odd">
 <td><code>RUN COMPLETE: NO</code></td>
@@ -1345,6 +1989,10 @@ from T1 to T2.</li>
 defined prediction index.</li>
 </ul>
 <p>Do not combine or pool Layer 1 and Layer 2 results.</p>
+<p>The clinical-utility outputs (stage 06: decision curves, net-benefit
+differences, PAF, number needed to screen) are <strong>apparent</strong>
+estimates (models fitted and evaluated in the same people), and PAF and
+NNS treat the score group as if it were a modifiable exposure.</p>
 <p>Please contact Ying Wang (<a href="mailto:yiwang@broadinstitute.org" class="email">yiwang@broadinstitute.org</a>) if you have any questions,
 and share the results with her upon completion.</p>
 </div>

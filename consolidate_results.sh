@@ -64,8 +64,12 @@ if [[ -z "$OUT" ]]; then
 fi
 
 # ---- Find every run's final/ directory (NEVER intermediate/) -----------------
+# Also skipped: <shared-design out-dir>/members/, where 00_run_shared_designs.sh writes stage-01
+# re-fits of member trajectories for its own use. Those are not results to return (and their N
+# can differ slightly from the site's per-trajectory run, which would make small counts derivable).
 finals=()
-while IFS= read -r d; do finals+=("$d"); done < <(find "$RESULTS_ROOT" -type d -name final -not -path '*/intermediate/*' | sort)
+while IFS= read -r d; do finals+=("$d"); done < <(find "$RESULTS_ROOT" -type d -name final -not -path '*/intermediate/*' -not -path "$RESULTS_ROOT/*/members/*" -not -path "$RESULTS_ROOT/*/members_progadj/*" \
+                                                     -not -path "$RESULTS_ROOT/members/*" -not -path "$RESULTS_ROOT/members_progadj/*" | sort)
 [[ ${#finals[@]} -gt 0 ]] || die "no  final/  directories found under $RESULTS_ROOT. Point --results-root at the folder that holds your run output directories."
 
 echo "Found ${#finals[@]} run(s) with a final/ directory under $RESULTS_ROOT"

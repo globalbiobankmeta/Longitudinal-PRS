@@ -136,7 +136,7 @@ option_list <- list(
   
   # PRS processing
   make_option("--prs_signs", type="character", default=NULL,
-              help="Prespecified per-PRS direction multipliers +1/-1, comma-separated in --prs_labels (onset,progression,outcome) order. -1 = flip that score, +1 = keep. E.g. '-1,-1,-1' flips all three; '1,-1,1' flips only progression. Use for a score with a known reversed allele/sign convention."),
+              help="Prespecified per-PRS direction multipliers +1/-1, comma-separated in --prs_labels order (onset,progression,outcome[,progression_adj]). -1 = flip that score, +1 = keep. E.g. '-1,-1,-1' flips all three; '1,-1,1' flips only progression. Use for a score with a known reversed allele/sign convention."),
   make_option("--auto_flip_prs", action="store_true", default=FALSE,
               help="DISCOURAGED: auto-flip a PRS if it is negatively correlated with the OUTCOME in the target cohort. This is target-outcome dependent; direction should come from discovery-stage allele harmonisation. [default: FALSE]"),
   make_option("--zscore_by_controls", action="store_true", default=FALSE,
@@ -158,7 +158,7 @@ option_list <- list(
   make_option("--ghat_threshold", type="numeric", default=0.02,
               help="Minimum G-hat(t) [default: 0.02]"),
   make_option("--min_cell_count", type="integer", default=10,
-              help="Disclosure: blank subgroup counts (timing/T1-status) below this [default: 10]"),
+              help="Disclosure threshold T: smallest publishable non-zero count; published counts 1..T-1, and statistics of groups that would reveal them, are blanked in the CSVs [default: 10]"),
   make_option("--min_events_total", type="integer", default=50,
               help="Hard floor on total T2 events; stop below this (full model not estimable) [default: 50]"),
 
@@ -247,7 +247,7 @@ option_list <- list(
   make_option("--prs_labels", type="character", default=NULL,
               help="Comma-separated labels for ALL PRS (primary first). E.g. 'Onset,Progression,Outcome'. Activates multi-PRS mode."),
   make_option("--prs_types", type="character", default=NULL,
-              help="Comma-separated PRS roles, matching --prs_labels order. Each must be: onset | progression | outcome."),
+              help="Comma-separated PRS roles, matching --prs_labels order. Each must be: onset | progression | outcome, plus optionally one progression_adj (collider-bias-adjusted progression score; adds models M3a/M4a/M5a/M7a)."),
   make_option("--prs_col_list", type="character", default=NULL,
               help="Comma-separated score column names, one per PRS file. Falls back to --prs_col for unlisted entries."),
   make_option("--models", type="character", default=NULL,
@@ -432,6 +432,9 @@ suppress_partition_all_or_none <- function(x, count_cols, threshold = 10L) {
   x[]
 }
 
+# TRUE where v is a count that may not be published (1..thr-1). 0 / NA / >= thr pass.
+is_small_count <- function(v, thr) { v <- suppressWarnings(as.numeric(v)); is.finite(v) & v > 0 & v < thr }
+
 parse_sex_labels <- function(sex_labels_str) {
   if (is.null(sex_labels_str) || sex_labels_str == "") return(NULL)
   pairs <- strsplit(sex_labels_str, ",")[[1]]
@@ -541,7 +544,8 @@ calculate_harrells_ci <- function(model, data, n_boot = 1000, seed = 42, max_pai
   # n_case_control_pairs = events x non-events: an UPPER BOUND on comparable
   # survival pairs (censoring makes many pairs non-comparable). Used only to
   # decide bootstrap-vs-SE CI, not as a concordance-pairs count.
-  n <- nrow(data); n_events <- sum(data$PHENO == 1); n_case_control_pairs <- n_events * (n - n_events)
+  # as.numeric: events x non-events overflows R's 32-bit integers beyond ~2.1e9 pairs (e.g. 200k people, 20k events)
+  n <- nrow(data); n_events <- as.numeric(sum(data$PHENO == 1)); n_case_control_pairs <- n_events * (n - n_events)
   n_pairs <- n_case_control_pairs  # legacy alias kept in the returned list
   smry <- summary(model)
   c_index <- smry$concordance[1]; c_se <- smry$concordance[2]
@@ -908,7 +912,10 @@ if (identical(opt$analysis_mode, "prospective")) {
   # in the T1 state at the index (0(+lag) for incident, recruit-T1 for prevalent);
   # T1_STATUS distinguishes the two (used as strata in the prospective models).
   prs[, AGE_INDEX  := fifelse(is_incident, AGE_T1 + lag_yr, AGE_RECRUIT)]
-  prs[, T1_DURATION := AGE_INDEX - AGE_T1]
+  # Computed directly rather than as AGE_INDEX - AGE_T1: that difference turns the constant
+  # incident lag into several floating-point values, which then passed the "constant
+  # covariate" check and entered the model with a ~1e13 coefficient (incident-only + lag).
+  prs[, T1_DURATION := fifelse(is_incident, lag_yr, AGE_RECRUIT - AGE_T1)]
   prs[, T1_STATUS  := factor(fifelse(is_incident, "Incident", "Prevalent"))]
   prs[, START := 0]
   prs[, STOP  := AGE_EXIT - AGE_INDEX]
@@ -1078,8 +1085,7 @@ calc_time_summary <- function(time_vec, label) {
     Mean = mean(time_vec, na.rm=TRUE),
     Median = median(time_vec, na.rm=TRUE),
     SD = sd(time_vec, na.rm=TRUE),
-    Min = min(time_vec, na.rm=TRUE),
-    Max = max(time_vec, na.rm=TRUE),
+    # Min/Max dropped (disclosure): each is a single individual's value.
     Q25 = quantile(time_vec, 0.25, na.rm=TRUE),
     Q75 = quantile(time_vec, 0.75, na.rm=TRUE)
   )
@@ -1112,14 +1118,14 @@ for (col in desc_cols) {
   if (!col %in% names(prs)) { cat("  ⚠ Column not found, skipping: ", col, "\n", sep=""); next }
   vec <- prs[[col]]
   ts <- calc_time_summary(vec, paste0(label_for_col(col), " Overall"))
-  time_summary <- rbind(time_summary, ts)
-  cat(sprintf("%s Overall: N=%s, Mean=%.2f (SD %.2f), Median=%.2f (IQR %.2f–%.2f), Range %.2f–%.2f\n",
-              label_for_col(col), format(ts$N, big.mark=","), ts$Mean, ts$SD, ts$Median, ts$Q25, ts$Q75, ts$Min, ts$Max))
+  time_summary <- rbind(time_summary, ts[, `:=`(.col = col, .part = "overall")])
+  cat(sprintf("%s Overall: N=%s, Mean=%.2f (SD %.2f), Median=%.2f (IQR %.2f–%.2f)\n",
+              label_for_col(col), format(ts$N, big.mark=","), ts$Mean, ts$SD, ts$Median, ts$Q25, ts$Q75))
   for (i in 0:1) {
     ph <- prs[PHENO == i]
     if (nrow(ph) > 0) {
       tmp <- calc_time_summary(ph[[col]], paste0(label_for_col(col), " ", if (i==0) "Censored (PHENO=0)" else "Events (PHENO=1)"))
-      time_summary <- rbind(time_summary, tmp)
+      time_summary <- rbind(time_summary, tmp[, `:=`(.col = col, .part = "pheno")])
     }
   }
   if (!is.null(opt$sex_col) && nzchar(opt$sex_col) && opt$sex_col %in% names(prs)) {
@@ -1137,7 +1143,7 @@ for (col in desc_cols) {
       sd <- prs[get(opt$sex_col) == sex_values[k]]
       if (nrow(sd) > 0) {
         tmp <- calc_time_summary(sd[[col]], paste0(label_for_col(col), " ", sex_labels[k]))
-        time_summary <- rbind(time_summary, tmp)
+        time_summary <- rbind(time_summary, tmp[, `:=`(.col = col, .part = "sex")])
       }
     }
     for (k in seq_along(sex_values)) {
@@ -1145,14 +1151,34 @@ for (col in desc_cols) {
         ss <- prs[get(opt$sex_col) == sex_values[k] & PHENO == j]
         if (nrow(ss) > 0) {
           tmp <- calc_time_summary(ss[[col]], paste0(label_for_col(col), " ", sex_labels[k], " - ", if (j==0) "Censored" else "Events"))
-          time_summary <- rbind(time_summary, tmp)
+          time_summary <- rbind(time_summary, tmp[, `:=`(.col = col, .part = "sex")])
         }
       }
     }
   }
 }
-numeric_cols <- c("Mean","Median","SD","Min","Max","Q25","Q75")
+numeric_cols <- c("Mean","Median","SD","Q25","Q75")
 time_summary[, (numeric_cols) := lapply(.SD, function(x) round(x, 2)), .SDcols=numeric_cols]
+# Disclosure Rule G/P: suppress a subgroup row whose N is 1..T-1 (N + all its
+# statistics), then all-or-none within each partition of the published Overall N
+# (one hidden row is recoverable by subtraction), consistent with followup_reverseKM:
+# the sex partition (sex + sex x Events/Censored rows) as a block; Events/Censored
+# as a block, which also blanks the sex block (sex x Events rows sum to Events).
+if (nrow(time_summary)) {
+  thr_ts <- if (!is.null(opt$min_cell_count)) opt$min_cell_count else 10L
+  suppress_small_cells(time_summary, count_cols = "N", threshold = thr_ts, estimate_cols = numeric_cols)
+  for (cc in unique(time_summary$.col)) {
+    ph_rows  <- which(time_summary$.col == cc & time_summary$.part == "pheno")
+    sex_rows <- which(time_summary$.col == cc & time_summary$.part == "sex")
+    ph_fail  <- any(!time_summary$minimum_cell_count_pass[ph_rows])
+    blank <- c(if (ph_fail) ph_rows, if (ph_fail || any(!time_summary$minimum_cell_count_pass[sex_rows])) sex_rows)
+    if (length(blank)) {
+      time_summary[blank, c("N", numeric_cols) := lapply(.SD, function(x) NA), .SDcols = c("N", numeric_cols)]
+      time_summary[blank, minimum_cell_count_pass := FALSE]
+    }
+  }
+  time_summary[, c(".col", ".part") := NULL]
+}
 time_summary_file <- file.path(opt$outdir, paste0(prefix, "time_summary.csv"))
 fwrite(time_summary, time_summary_file)
 cat("\n✓ Saved time summary table:", basename(time_summary_file), "\n\n")
@@ -1188,8 +1214,8 @@ summarise_cohort <- function(dt, label, fu_col = "FOLLOWUP") {
     summary = label,
     N = nrow(dt), N_events = sum(ev, na.rm=TRUE), N_censored = sum(dt$PHENO == 0, na.rm=TRUE),
     event_percent = round(100 * mean(dt$PHENO == 1, na.rm=TRUE), 2),
-    reverseKM_median = rk$q["Q50"], reverseKM_q25 = rk$q["Q25"], reverseKM_q75 = rk$q["Q75"],
-    reverseKM_max = rk$max_followup
+    reverseKM_median = rk$q["Q50"], reverseKM_q25 = rk$q["Q25"], reverseKM_q75 = rk$q["Q75"]
+    # reverseKM_max dropped (disclosure): a single individual's follow-up time.
   )
   if ("AGE_T1" %in% names(dt)) out[, `:=`(age_T1_median=q(dt$AGE_T1,.5), age_T1_q25=q(dt$AGE_T1,.25), age_T1_q75=q(dt$AGE_T1,.75))]
   if (all(c("AGE_T1","TIME_SINCE_T1") %in% names(dt))) {
@@ -1226,11 +1252,11 @@ revkm_rows[[length(revkm_rows)+1]] <- data.table(
   Events = sum(prs$PHENO == 1),
   Median_FU = rk_overall$q["Q50"],
   Q25_FU = rk_overall$q["Q25"],
-  Q75_FU = rk_overall$q["Q75"],
-  Max_FU = rk_overall$max_followup
+  Q75_FU = rk_overall$q["Q75"]
+  # Max_FU dropped (disclosure): a single individual's follow-up time.
 )
-cat(sprintf("Reverse KM (overall): Median follow-up = %.2f (Q25 %.2f, Q75 %.2f), Max %.2f | N=%s, Censors=%s\n",
-            revkm_rows[[1]]$Median_FU, revkm_rows[[1]]$Q25_FU, revkm_rows[[1]]$Q75_FU, revkm_rows[[1]]$Max_FU,
+cat(sprintf("Reverse KM (overall): Median follow-up = %.2f (Q25 %.2f, Q75 %.2f) | N=%s, Censors=%s\n",
+            revkm_rows[[1]]$Median_FU, revkm_rows[[1]]$Q25_FU, revkm_rows[[1]]$Q75_FU,
             format(nrow(prs), big.mark=","), format(sum(prs$PHENO==0), big.mark=",")))
 
 # By sex
@@ -1256,8 +1282,7 @@ if (!is.null(opt$sex_col) && nzchar(opt$sex_col) && opt$sex_col %in% names(prs))
         Events = sum(sd$PHENO == 1),
         Median_FU = rk$q["Q50"],
         Q25_FU = rk$q["Q25"],
-        Q75_FU = rk$q["Q75"],
-        Max_FU = rk$max_followup
+        Q75_FU = rk$q["Q75"]
       )
     }
   }
@@ -1265,7 +1290,7 @@ if (!is.null(opt$sex_col) && nzchar(opt$sex_col) && opt$sex_col %in% names(prs))
 }
 
 reverse_km_table <- rbindlist(revkm_rows, use.names=TRUE, fill=TRUE)
-num_cols_rkm <- c("Median_FU","Q25_FU","Q75_FU","Max_FU")
+num_cols_rkm <- c("Median_FU","Q25_FU","Q75_FU")
 reverse_km_table[, (num_cols_rkm) := lapply(.SD, function(x) round(as.numeric(x), 2)), .SDcols=num_cols_rkm]
 # Disclosure: suppress a small SUBGROUP row (per group; the large overall row
 # passes). Blanks N/Events/Censors and the follow-up estimates for that row.
@@ -1400,7 +1425,7 @@ extra_terms <- character(0)
 strata_term <- character(0)
 spline_or_linear <- function(col, label) {
   x  <- DT[[col]][is.finite(DT[[col]])]
-  nd <- length(unique(x))
+  nd <- length(unique(signif(x, 10)))   # tolerant: floating-point noise is not variation
   if (nd < 2) {
     # Constant covariate: unestimable. Entering it yields an NA coefficient that
     # later breaks riskRegression's predictCox ("parameters ... have no value 'NA'").
@@ -1488,10 +1513,15 @@ if (multi_prs_active) {
     stop("Exactly one PRS is required per role; duplicated role(s): ", paste(dup_roles, collapse=", "),
          "\n  Duplicate scores would be mislabelled across M1-M7. Supplied --prs_types: ",
          paste(all_prs_types, collapse=", "))
-  # Exactly three scores — a 4th with an unrecognised role would otherwise load
-  # and enter complete-case alignment even though it is not part of M0-M7.
-  if (length(all_prs_types) != 3L || !setequal(all_prs_types, needed_roles))
-    stop("Exactly three PRSs are required (onset, outcome, progression). Supplied --prs_types: ",
+  # Exactly three scores, plus at most one optional collider-bias-adjusted
+  # progression score (role "progression_adj"). Any other extra score would load
+  # and enter complete-case alignment even though no model uses it.
+  has_prog_adj <- "progression_adj" %in% all_prs_types
+  if (!length(all_prs_types) %in% c(3L, 4L) ||
+      !setequal(all_prs_types, c(needed_roles, if (has_prog_adj) "progression_adj")) ||
+      sum(all_prs_types == "progression_adj") > 1L)
+    stop("Exactly three PRSs are required (onset, outcome, progression), plus optionally one ",
+         "progression_adj (collider-bias-adjusted progression). Supplied --prs_types: ",
          paste(all_prs_types, collapse=", "))
   # Parse explicit prespecified direction multipliers (--prs_signs), if given.
   prs_signs_vec <- NULL
@@ -1569,9 +1599,34 @@ if (multi_prs_active) {
   summary_pre <- summarise_cohort(DT, "pre_alignment")
   if (length(std_cols_all)) {
     n_before <- nrow(DT)
-    keep <- Reduce(`&`, lapply(std_cols_all, function(cc) is.finite(DT[[cc]])))
+    # The three-PRS step first, so its attrition row means the same with or without
+    # the optional adjusted score; the adjusted score's own loss is recorded after it.
+    adj_std_col <- if (has_prog_adj) multi_prs_std_cols[[all_prs_labels[all_prs_types == "progression_adj"]]] else NULL
+    keep <- Reduce(`&`, lapply(setdiff(std_cols_all, adj_std_col), function(cc) is.finite(DT[[cc]])))
     DT <- DT[keep]
     record_stage(DT, "complete_three_PRS")
+    n_dropped_prog_adj <- 0L
+    if (!is.null(adj_std_col) && adj_std_col %in% names(DT)) {
+      keep_adj <- is.finite(DT[[adj_std_col]])
+      n_dropped_prog_adj <- sum(!keep_adj)
+      DT <- DT[keep_adj]
+      record_stage(DT, "complete_progression_adj_PRS")
+      if (n_dropped_prog_adj > 0)
+        cat("\n  ⚠ ", format(n_dropped_prog_adj, big.mark=","), " individual(s) with the three PRSs lack the ",
+            "adjusted progression PRS and were dropped.\n",
+            "    Every model, M0-M7 included, is fitted on the smaller sample, so M0-M7 will not match\n",
+            "    a run without --progression-adj-prs-file exactly.\n", sep="")
+      if (is_small_count(n_dropped_prog_adj, opt$min_cell_count))
+        cat("  ⚠ DISCLOSURE: fewer than --min_cell_count people were dropped. If results of a run WITHOUT the\n",
+            "    adjusted score have already been returned, its N minus this run's N is that small count:\n",
+            "    replace (do not add to) the earlier results, or ask for an adjusted score covering everyone.\n", sep="")
+      # The same score passed twice (or a near-copy) makes every adjusted-vs-original contrast degenerate.
+      prog_std_col <- multi_prs_std_cols[[all_prs_labels[all_prs_types == "progression"]]]
+      r_adj <- suppressWarnings(cor(DT[[adj_std_col]], DT[[prog_std_col]], use = "complete.obs"))
+      if (is.finite(r_adj) && abs(r_adj) > 0.999)
+        stop(sprintf("The adjusted progression PRS is essentially identical to the progression PRS (r = %.5f). ", r_adj),
+             "Check that --progression-adj-prs-file points to the collider-bias-adjusted score.")
+    }
     n_dropped <- n_before - nrow(DT)
     if (n_dropped > 0) {
       cat("\n  ⚠ Dropped", format(n_dropped, big.mark=","),
@@ -1672,6 +1727,16 @@ if (multi_prs_active) {
     if (length(onset_lbls)   && length(outcome_lbls)) model_specs[["Onset_Outcome"]]           <- c(onset_lbls, outcome_lbls)
     if (length(onset_lbls)   && length(prog_lbls) && length(outcome_lbls))
       model_specs[["Onset_Progression_Outcome"]] <- c(onset_lbls, prog_lbls, outcome_lbls)
+    # Optional collider-bias-adjusted progression score: the four models that
+    # contain the progression score are refitted with the adjusted score in its
+    # place (M3a/M4a/M5a/M7a). M0, M1, M2 and M6 do not involve progression.
+    adj_lbls <- all_prs_labels[all_prs_types=="progression_adj"]
+    if (length(adj_lbls)) {
+      model_specs[["ProgressionAdj"]]               <- adj_lbls
+      model_specs[["Onset_ProgressionAdj"]]         <- c(onset_lbls, adj_lbls)
+      model_specs[["Outcome_ProgressionAdj"]]       <- c(outcome_lbls, adj_lbls)
+      model_specs[["Onset_ProgressionAdj_Outcome"]] <- c(onset_lbls, adj_lbls, outcome_lbls)
+    }
   }
   cat("\nModel combinations to fit:\n")
   for (nm in names(model_specs)) cat("  ", nm, ":", paste(model_specs[[nm]], collapse=", "), "\n")
@@ -1694,8 +1759,14 @@ if (multi_prs_active) {
   #
   # M6 is a two-PRS model; M7 is the full model. This matches the manuscript's
   # final table. Leave-one-out tests are taken from M7.
+  #
+  # With a collider-bias-adjusted progression score (role progression_adj), the
+  # models containing it take the id of their unadjusted counterpart plus "a":
+  #   {progression_adj} -> M3a, {onset, progression_adj} -> M4a,
+  #   {outcome, progression_adj} -> M5a, {onset, outcome, progression_adj} -> M7a
   role_of_label <- setNames(all_prs_types, all_prs_labels)
-  prs_id_of_role <- c(onset = "PRS_T0T1", outcome = "PRS_T0T2", progression = "PRS_T1T2")
+  prs_id_of_role <- c(onset = "PRS_T0T1", outcome = "PRS_T0T2", progression = "PRS_T1T2",
+                      progression_adj = "PRS_T1T2adj")
 
   model_id_for_roles <- function(roles) {
     key <- paste(sort(unique(roles)), collapse = "+")
@@ -1708,6 +1779,10 @@ if (multi_prs_active) {
            "outcome+progression"         = "M5",
            "onset+outcome"               = "M6",
            "onset+outcome+progression"   = "M7",
+           "progression_adj"                 = "M3a",
+           "onset+progression_adj"           = "M4a",
+           "outcome+progression_adj"         = "M5a",
+           "onset+outcome+progression_adj"   = "M7a",
            NA_character_)
   }
 
@@ -1873,7 +1948,10 @@ create_standard_quantiles <- function(prs_std, n_quantiles, ref_group="lowest") 
 create_extreme_quantile_single <- function(prs_std, percentile) {
   groups <- rep("Middle", length(prs_std))
   top_thresh <- quantile(prs_std, 1 - percentile/100, na.rm=TRUE)
-  groups[prs_std >= top_thresh] <- paste0("Top", percentile, "%")
+  # '>' (not '>='): the same boundary rule as cut() in create_standard_quantiles, so Top10% is
+  # exactly decile Q10 and Top20% exactly quintile Q5. With '>=' a person at the threshold sat in
+  # Top10% but not in Q10, a one-person difference between two published groups.
+  groups[prs_std > top_thresh] <- paste0("Top", percentile, "%")
   bottom_thresh <- quantile(prs_std, percentile/100, na.rm=TRUE)
   groups[prs_std <= bottom_thresh] <- paste0("Bottom", percentile, "%")
   all_labels <- c(paste0("Bottom", percentile, "%"), "Middle", paste0("Top", percentile, "%"))
@@ -2034,9 +2112,9 @@ if (fit_legacy_clinical) {
   prs_coef_full <- model_stats$full$coefficients[variable == "PRS_std"]
 } else {
   if (has_clinical && multi_prs_active)
-    cat("MODEL 3 & 4 (legacy Clinical/Full): skipped — superseded by the Clinical_M0-M7 ladder\n\n")
+    cat("Legacy single-PRS Clinical/Full models: skipped — superseded by the Clinical_M0-M7 ladder\n\n")
   else
-    cat("MODEL 3 & 4: Skipped (no clinical covariates specified)\n\n")
+    cat("Legacy single-PRS Clinical/Full models: skipped (no clinical covariates specified)\n\n")
 }
 
 # Quantile models
@@ -2055,6 +2133,45 @@ for (q_name in names(quantile_list)) {
   quantile_models[[q_name]] <- fit_quant
 }
 cat("\n")
+
+# Disclosure Rule G/P for the quantile models: se(coef) of a group term is
+# ~sqrt(1/D_g + 1/D_ref), so a group's events are recoverable from its estimate.
+# Gate each model on its ANALYSED rows (fit$model; DT is one row per person, IIDs
+# asserted unique): every group, reference included, needs N_g >= T and D_g = 0 or
+# >= T (D_g = PHENO==1 rows, i.e. the status column of Surv(START, STOP, PHENO)).
+# A failing model's statistics are blanked in the published CSVs only (all terms,
+# all-or-none); fitted_models.rds / model_metadata.rds are unchanged.
+quantile_gate <- list()
+{
+  thr_q <- if (!is.null(opt$min_cell_count)) opt$min_cell_count else 10L
+  for (q_name in names(quantile_models)) {
+    fq <- quantile_models[[q_name]]; qv <- paste0("PRS_", q_name)
+    grp <- fq$model[[qv]]; st <- as.matrix(fq$y)[, "status"]
+    rid <- suppressWarnings(as.integer(rownames(fq$model)))
+    ids <- if (length(rid) == length(grp) && all(is.finite(rid)) && "IID" %in% names(DT)) DT$IID[rid] else seq_along(grp)
+    n_g <- tapply(ids, grp, data.table::uniqueN); n_g[is.na(n_g)] <- 0
+    d_g <- tapply(st == 1, grp, sum);              d_g[is.na(d_g)] <- 0
+    reason <- if (any(is_small_count(n_g, thr_q))) "group_n" else if (any(is_small_count(d_g, thr_q))) "group_events" else NA_character_
+    quantile_gate[[paste0("Quantile_", q_name)]] <- reason
+    if (!is.na(reason)) cat("  Disclosure: Quantile_", q_name, " has a group failing the minimum cell count (",
+                            reason, "); its statistics are blanked in the published tables\n", sep="")
+  }
+}
+# Model names (model_stats / comparison naming) whose quantile statistics must be blanked.
+quantile_fail <- names(quantile_gate)[!vapply(quantile_gate, is.na, logical(1))]
+# Adds minimum_cell_count_pass / suppression_reason and blanks `cols` for failing models.
+.apply_quantile_gate <- function(x, cols, model_col = "model", key = function(m) m) {
+  if (is.null(x) || !nrow(x)) return(x)
+  k <- key(x[[model_col]])
+  fail <- k %in% quantile_fail
+  x[, minimum_cell_count_pass := !fail]
+  x[, suppression_reason := NA_character_]
+  if (any(fail)) {
+    x[fail, suppression_reason := unlist(quantile_gate[k[fail]])]
+    for (cc in intersect(cols, names(x))) x[fail, (cc) := NA]
+  }
+  x[]
+}
 
 # ==============================================================================
 # MULTI-PRS MODEL COMBINATIONS
@@ -2086,6 +2203,10 @@ if (multi_prs_active && !is.null(model_specs) && length(model_specs) > 0) {
   # return silently with M5 or M7 absent. Hard-stop listing any missing core model.
   required_core_models <- c("Onset","Outcome","Progression","Onset_Progression",
                             "Outcome_Progression","Onset_Outcome","Onset_Progression_Outcome")
+  # The adjusted-score models are enforced only for the automatic model set (no --models).
+  if (isTRUE(has_prog_adj) && !(!is.null(opt$models) && nzchar(opt$models)))
+    required_core_models <- c(required_core_models, "ProgressionAdj", "Onset_ProgressionAdj",
+                              "Outcome_ProgressionAdj", "Onset_ProgressionAdj_Outcome")
   missing_core <- setdiff(required_core_models, names(fitted_models))
   if (length(missing_core))
     stop("Required M0-M7 core models failed to fit: ", paste(missing_core, collapse=", "),
@@ -2214,7 +2335,14 @@ if (multi_prs_active && exists("model_map") && nrow(model_map) > 1) {
     list("M2","M5","M5 vs M2: progression beyond outcome",                  TRUE ),
     list("M6","M7","M7 vs M6: progression beyond onset + outcome",          FALSE),
     list("M5","M7","M7 vs M5: onset beyond outcome + progression",          FALSE),
-    list("M4","M7","M7 vs M4: outcome beyond onset + progression",          FALSE)
+    list("M4","M7","M7 vs M4: outcome beyond onset + progression",          FALSE),
+    # The same tests with the collider-bias-adjusted progression score (present only
+    # when it was supplied). Not flagged primary: the prespecified primaries are above.
+    list("M1","M4a","M4a vs M1: adjusted progression beyond onset",              FALSE),
+    list("M2","M5a","M5a vs M2: adjusted progression beyond outcome",            FALSE),
+    list("M6","M7a","M7a vs M6: adjusted progression beyond onset + outcome",    FALSE),
+    list("M5a","M7a","M7a vs M5a: onset beyond outcome + adjusted progression",  FALSE),
+    list("M4a","M7a","M7a vs M4a: outcome beyond onset + adjusted progression",  FALSE)
   )
   key_lookup <- setNames(
     lapply(key_tests, function(k) list(label=k[[3]], primary=k[[4]])),
@@ -2257,6 +2385,13 @@ if (multi_prs_active && exists("model_map") && nrow(model_map) > 1) {
         cindex_full       = summary(fb)$concordance[1],
         cindex_reduced    = summary(fa)$concordance[1],
         delta_cindex      = summary(fb)$concordance[1] - summary(fa)$concordance[1],
+        # Paired SE of the difference: concordance() of the two fits on the same people gives the
+        # joint (infinitesimal-jackknife) variance, so the correlation of the two C's is used.
+        # NA unless both fits are on the same people (concordance() only warns otherwise).
+        delta_cindex_se   = if (!isTRUE(all.equal(unclass(fa$y), unclass(fb$y), check.attributes = FALSE))) NA_real_ else
+                              tryCatch({ v <- survival::concordance(fa, fb)$var
+                                         sqrt(max(0, v[1, 1] + v[2, 2] - 2 * v[1, 2])) },
+                                       error = function(e) NA_real_, warning = function(w) NA_real_),
         rsq_RS_full       = summary(fb)$rsq[1],
         rsq_RS_reduced    = summary(fa)$rsq[1],
         delta_rsq_RS      = summary(fb)$rsq[1] - summary(fa)$rsq[1],
@@ -2284,7 +2419,18 @@ if (multi_prs_active && exists("model_map") && nrow(model_map) > 1) {
     } else cat("  (none available with the models fitted)\n")
 
     lrt_file <- file.path(opt$outdir, paste0(prefix, "model_lrt_ladder.csv"))
-    fwrite(lrt_ladder, lrt_file)
+    # Disclosure Rule D: n_core - n (people dropped for missing clinical covariates), and their
+    # events and non-events, must not be 1..T-1; blank n/n_events on such rows (published CSV only).
+    lrt_pub <- copy(lrt_ladder)
+    {
+      thr_d <- if (!is.null(opt$min_cell_count)) opt$min_cell_count else 10L
+      bad <- is_small_count(abs(fit_base$n - lrt_pub$n), thr_d) | is_small_count(abs(fit_base$nevent - lrt_pub$n_events), thr_d) |
+             is_small_count(abs((fit_base$n - fit_base$nevent) - (lrt_pub$n - lrt_pub$n_events)), thr_d)
+      if (any(bad)) lrt_pub[bad, c("n", "n_events") := NA]
+      # chisq / (log(1 - rsq_reduced) - log(1 - rsq_full)) = n: the R2 columns go too on such rows.
+      if (any(bad)) lrt_pub[bad, intersect(c("rsq_RS_full", "rsq_RS_reduced", "delta_rsq_RS"), names(lrt_pub)) := NA]
+    }
+    fwrite(lrt_pub, lrt_file)
     cat("\n✓ Saved nested-model LRT ladder:", basename(lrt_file),
         sprintf("(%d nested pairs)\n\n", nrow(lrt_ladder)))
   } else {
@@ -2309,10 +2455,21 @@ if (multi_prs_active && exists("model_map") && nrow(model_map) > 1) {
     # fitting, so this flags the case where a key LRT is degenerate/unavailable.
     run_complete = m4vm1 && m5vm2 && m7vm6
   )
+  # When the adjusted progression score was supplied, its three key tests are part
+  # of what was requested, so they also count towards run_complete.
+  if (isTRUE(has_prog_adj) && !(!is.null(opt$models) && nzchar(opt$models))) {
+    m4avm1 <- isTRUE(.avail("M4a vs M1")); m5avm2 <- isTRUE(.avail("M5a vs M2")); m7avm6 <- isTRUE(.avail("M7a vs M6"))
+    run_status[, `:=`(M4a_vs_M1_available = m4avm1, M5a_vs_M2_available = m5avm2,
+                      M7a_vs_M6_available = m7avm6)]
+    run_status[, run_complete := run_complete && m4avm1 && m5avm2 && m7avm6]
+    setcolorder(run_status, c(setdiff(names(run_status), "run_complete"), "run_complete"))
+  }
   fwrite(run_status, file.path(opt$outdir, paste0(prefix, "run_status.csv")))
-  cat("✓ Saved run_status.csv (M4vsM1:", m4vm1, "| M5vsM2:", m5vm2, "| M7vsM6:", m7vm6, ")\n")
+  cat("✓ Saved run_status.csv (M4vsM1:", m4vm1, "| M5vsM2:", m5vm2, "| M7vsM6:", m7vm6,
+      if (isTRUE(has_prog_adj)) paste("| M4avsM1:", m4avm1, "| M5avsM2:", m5avm2, "| M7avsM6:", m7avm6) else "", ")\n")
   if (!run_status$run_complete)
-    cat("  ⚠ run_complete=FALSE: a required key LRT (M4 vs M1 / M5 vs M2 / M7 vs M6) is unavailable.\n")
+    cat("  ⚠ run_complete=FALSE: a required key LRT (M4 vs M1 / M5 vs M2 / M7 vs M6",
+        if (isTRUE(has_prog_adj)) ", or their adjusted-progression versions" else "", ") is unavailable.\n", sep="")
   cat("\n")
 }
 
@@ -2363,10 +2520,20 @@ if (multi_prs_active && length(multi_prs_std_cols) > 1) {
   # ---- variance inflation factors -------------------------------------------
   # VIF_j = 1/(1 - R2_j) from regressing PRS_j on the other PRS + covariates.
   # Computed directly with lm() to avoid adding a dependency on `car`.
-  if (length(cols) > 1) {
+  # VIF is computed within each set of scores that enter a model together (prs_set):
+  # "original" = onset + progression + outcome (M7) and, when supplied,
+  # "adjusted" = onset + adjusted progression + outcome (M7a). The two progression
+  # scores never share a model, so regressing one on the other would report a
+  # meaningless VIF.
+  role_cols <- setNames(cols, unname(role_of_label[lbls]))
+  vif_sets <- list(original = unname(role_cols[intersect(c("onset","progression","outcome"), names(role_cols))]))
+  if ("progression_adj" %in% names(role_cols))
+    vif_sets$adjusted <- unname(role_cols[intersect(c("onset","progression_adj","outcome"), names(role_cols))])
+  vif_sets <- Filter(function(s) length(s) > 1, vif_sets)
+  if (length(vif_sets) && length(cols) > 1) {
     vif_rows <- list()
-    for (i in seq_along(cols)) {
-      others <- setdiff(cols, cols[i])
+    for (set_nm in names(vif_sets)) for (i in match(vif_sets[[set_nm]], cols)) {
+      others <- setdiff(vif_sets[[set_nm]], cols[i])
       # CORE VIF: adjust for the other PRSs and CORE covariates only. Including
       # optional clinical_covs would make lm() complete-case on them, shrinking the
       # VIF sample and changing the core PRS collinearity estimate. (A separate
@@ -2378,7 +2545,7 @@ if (multi_prs_active && length(multi_prs_std_cols) > 1) {
       fml <- as.formula(paste(cols[i], "~", paste(rhs, collapse=" + ")))
       r2  <- tryCatch(summary(lm(fml, data=DT))$r.squared, error=function(e) NA_real_)
       vif_rows[[length(vif_rows)+1L]] <- data.table(
-        prs = lbls[i], prs_id = prs_id_of_label(lbls[i]),
+        prs_set = set_nm, prs = lbls[i], prs_id = prs_id_of_label(lbls[i]),
         r_squared_on_others = r2,
         VIF = if (is.finite(r2) && r2 < 1) 1/(1-r2) else NA_real_
       )
@@ -2386,32 +2553,35 @@ if (multi_prs_active && length(multi_prs_std_cols) > 1) {
     if (length(vif_rows)) {
       prs_vif <- rbindlist(vif_rows)
       for (i in seq_len(nrow(prs_vif)))
-        cat(sprintf("  VIF %-12s %.3f%s\n", prs_vif$prs_id[i], prs_vif$VIF[i],
+        cat(sprintf("  VIF %-9s %-12s %.3f%s\n", prs_vif$prs_set[i], prs_vif$prs_id[i], prs_vif$VIF[i],
                     ifelse(is.finite(prs_vif$VIF[i]) && prs_vif$VIF[i] > 5, "   ⚠ >5", "")))
       f <- file.path(opt$outdir, paste0(prefix, "prs_vif.csv"))
       fwrite(prs_vif, f); cat("\n✓ Saved:", basename(f), "\n\n")
     }
-    # Optional CLINICAL VIF: the three PRSs adjusted for core + clinical covariates,
+    # Optional CLINICAL VIF: each PRS set adjusted for core + clinical covariates,
     # on the clinical complete-case sample. Separate file so the core VIF stays on
     # the full core sample.
     if (exists("has_clinical") && isTRUE(has_clinical) && exists("DT_clinical") &&
         length(clinical_covs) && nrow(DT_clinical) > length(cols) + 2) {
       cvif_rows <- list()
-      for (i in seq_along(cols)) {
-        rhs_c <- c(setdiff(cols, cols[i]), mycovs, clinical_covs)
+      for (set_nm in names(vif_sets)) for (i in match(vif_sets[[set_nm]], cols)) {
+        rhs_c <- c(setdiff(vif_sets[[set_nm]], cols[i]), mycovs, clinical_covs)
         rhs_c <- intersect(rhs_c, names(DT_clinical)); rhs_c <- c(rhs_c, extra_terms)
         if (!length(rhs_c)) next
         fml_c <- as.formula(paste(cols[i], "~", paste(rhs_c, collapse=" + ")))
         r2c <- tryCatch(summary(lm(fml_c, data=DT_clinical))$r.squared, error=function(e) NA_real_)
         cvif_rows[[length(cvif_rows)+1L]] <- data.table(
-          prs = lbls[i], prs_id = prs_id_of_label(lbls[i]),
+          prs_set = set_nm, prs = lbls[i], prs_id = prs_id_of_label(lbls[i]),
           r_squared_on_others = r2c,
           VIF = if (is.finite(r2c) && r2c < 1) 1/(1-r2c) else NA_real_,
           n = nrow(DT_clinical))
       }
       if (length(cvif_rows)) {
         fc <- file.path(opt$outdir, paste0(prefix, "prs_vif_clinical.csv"))
-        fwrite(rbindlist(cvif_rows), fc); cat("✓ Saved:", basename(fc), "(clinical sample VIF)\n\n")
+        cvif <- rbindlist(cvif_rows)
+        # Disclosure Rule D: n_core - n_clinical must not be 1..T-1.
+        if (is_small_count(nrow(DT) - nrow(DT_clinical), if (!is.null(opt$min_cell_count)) opt$min_cell_count else 10L)) cvif[, n := NA_integer_]
+        fwrite(cvif, fc); cat("✓ Saved:", basename(fc), "(clinical sample VIF)\n\n")
       }
     }
   }
@@ -2666,6 +2836,9 @@ metadata <- list(
   model_map = if (exists("model_map")) model_map else NULL,
   lrt_ladder = if (exists("lrt_ladder") && nrow(lrt_ladder)) lrt_ladder else NULL,
   n_dropped_incomplete_prs = if (exists("multi_prs_n_dropped")) multi_prs_n_dropped else 0L,
+  # Of those, the number dropped only for lacking the adjusted progression score.
+  n_dropped_progression_adj_prs = if (exists("n_dropped_prog_adj")) n_dropped_prog_adj else 0L,
+  has_progression_adj = isTRUE(multi_prs_active) && exists("has_prog_adj") && isTRUE(has_prog_adj),
   analysis_mode = opt$analysis_mode,
   lag_days = opt$lag_days,
   n_events_total = if (exists("n_events_total")) n_events_total else NA_integer_,
@@ -2764,10 +2937,13 @@ cat("✓ Saved trajectory_summary.csv\n")
     )]
     # Recruitment-age coverage of the ORIGINAL merge. Every count above is
     # conditional on having a recruitment age, so without this the table looks
-    # complete even when the recruitment file covered a small minority. A percentage
-    # is not a cell count, so it carries no disclosure risk.
+    # complete even when the recruitment file covered a small minority. The percentage
+    # times the phenotype N recovers the number WITHOUT a recruitment age, so it is
+    # withheld when that number is 1..T-1.
     if (exists("recruit_coverage_pct"))
-      qc[, `:=`(recruit_coverage_pct = round(recruit_coverage_pct, 2))]
+      qc[, `:=`(recruit_coverage_pct = if (is_small_count(recruit_coverage_total - recruit_coverage_n,
+                                                          if (!is.null(opt$min_cell_count)) opt$min_cell_count else 10L))
+                                         NA_real_ else round(recruit_coverage_pct, 2))]
   }
   # Disclosure: the interval bins are an EXHAUSTIVE partition that sums to the
   # retained event total, and the recruit bins likewise — so a single hidden bin is
@@ -2777,15 +2953,23 @@ cat("✓ Saved trajectory_summary.csv\n")
   interval_bins <- intersect(c("N_same_day","N_1_30d","N_31_90d","N_91_365d","N_over_365d"), names(qc))
   recruit_bins  <- intersect(c("N_T1_before_recruit","N_T1_after_recruit","N_T2_before_recruit",
                                "N_historical","N_prevalent_future","N_incident"), names(qc))
-  any_small <- FALSE
+  any_small <- FALSE; interval_suppressed <- FALSE
   for (grp in list(interval_bins, recruit_bins)) {
     if (!length(grp)) next
     vals <- suppressWarnings(as.numeric(unlist(qc[1, ..grp])))
     if (any(is.finite(vals) & vals > 0 & vals < thr)) {
       for (cc in grp) qc[[cc]] <- NA_integer_
       any_small <- TRUE
+      if (identical(grp, interval_bins)) interval_suppressed <- TRUE
     }
   }
+  # Disclosure Rule D: pct_within_* x N_events recovers the count <= 30/90 d (and
+  # their difference recovers N_31_90d). Blank both when the interval partition was
+  # suppressed, or a pct when its implied count or complement is 1..T-1.
+  c30 <- sum(d <= 30, na.rm=TRUE); c90 <- sum(d <= 90, na.rm=TRUE)
+  if (interval_suppressed || any(is_small_count(c(c30, nE - c30, c90 - c30), thr))) qc[, pct_within_30d := NA_real_]
+  if (interval_suppressed || any(is_small_count(c(c90, nE - c90, c90 - c30), thr))) qc[, pct_within_90d := NA_real_]
+  if (nE && (is.na(qc$pct_within_30d) || is.na(qc$pct_within_90d))) any_small <- TRUE
   qc[, minimum_cell_count_pass := !any_small]
   qc
 }
@@ -2830,14 +3014,40 @@ data_file <- file.path(opt$outdir, paste0(prefix, "data_processed.rds")); saveRD
 models_file <- file.path(opt$outdir, paste0(prefix, "fitted_models.rds")); saveRDS(results, models_file); cat("✓", basename(models_file), "\n")
 metadata_file <- file.path(opt$outdir, paste0(prefix, "model_metadata.rds")); saveRDS(metadata, metadata_file); cat("✓", basename(metadata_file), "\n")
 
+# Disclosure (published CSVs only; the RDS objects above are untouched):
+#  Rule G/P — a Quantile_* model with any group failing the minimum cell count has
+#    ALL its model-specific statistics blanked in model_comparison / all_coefficients
+#    / ph_tests / harrells_ci_details / uno_cindex_details (n/n_events are whole-
+#    cohort and kept). See quantile_gate above.
+#  Rule D — a model fitted on fewer rows than Base (clinical complete-case ladder,
+#    legacy Clinical/Full) whose n, n_events or non-events differ from Base by 1..T-1 has its
+#    n/n_events blanked (statistics kept).
+comparison_pub <- .apply_quantile_gate(copy(comparison_table),
+  setdiff(names(comparison_table), c("model","model_id","ladder","prs_terms","n","n_events","harrells_CI_method","uno_method")))
+{
+  thr_d <- if (!is.null(opt$min_cell_count)) opt$min_cell_count else 10L
+  bad_n <- is_small_count(abs(fit_base$n - comparison_pub$n), thr_d) |
+           is_small_count(abs(fit_base$nevent - comparison_pub$n_events), thr_d) |
+           is_small_count(abs((fit_base$n - fit_base$nevent) - (comparison_pub$n - comparison_pub$n_events)), thr_d)
+  # n_case_control_pairs is a function of the sample's event/non-event counts too.
+  # So are BIC (BIC - AIC = p (log n_events - 2)), R2 and max R2 (each with the log-likelihoods gives n),
+  # and the null log-likelihood.
+  if (any(bad_n)) comparison_pub[bad_n, intersect(c("n", "n_events", "n_case_control_pairs", "BIC", "rsquare", "max_rsquare",
+                                                    "loglik_null"), names(comparison_pub)) := NA]
+  rule_d_models <- comparison_pub$model[bad_n]
+}
 comparison_file <- file.path(opt$outdir, paste0(prefix, "model_comparison.csv"))
-fwrite(comparison_table, comparison_file); cat("✓", basename(comparison_file), "\n")
+fwrite(comparison_pub, comparison_file); cat("✓", basename(comparison_file), "\n")
 
 all_coefs <- rbindlist(lapply(model_stats, function(x) x$coefficients))
 if (exists("model_map"))
   all_coefs <- merge(all_coefs, model_map[, .(model, model_id, prs_terms, ladder)], by="model", all.x=TRUE)
+all_coefs <- .apply_quantile_gate(all_coefs, c("coef","exp_coef","se_coef","z","p","HR","CI_lower","CI_upper"))
 fwrite(all_coefs, file.path(opt$outdir, paste0(prefix, "all_coefficients.csv"))); cat("✓", paste0(prefix, "all_coefficients.csv"), "\n")
 ph_combined <- rbindlist(lapply(ph_tests, function(x) if(!is.null(x)) x$table else NULL))
+# ph_tests is keyed by fitted_models names ("quantile_<q>") -> map to "Quantile_<q>".
+if (nrow(ph_combined) > 0)
+  ph_combined <- .apply_quantile_gate(ph_combined, c("chisq","p","violates"), key = function(m) sub("^quantile_", "Quantile_", m))
 if (nrow(ph_combined) > 0) { fwrite(ph_combined, file.path(opt$outdir, paste0(prefix, "ph_tests.csv"))); cat("✓", paste0(prefix, "ph_tests.csv"), "\n") }
 
 ci_details <- data.table(
@@ -2849,6 +3059,8 @@ ci_details <- data.table(
   n_case_control_pairs = sapply(ci_results, function(x) x$n_case_control_pairs),
   harrells_method = sapply(ci_results, function(x) x$method)
 )
+ci_details <- .apply_quantile_gate(ci_details, c("harrells_c","harrells_ci_lower","harrells_ci_upper","harrells_se","n_case_control_pairs"))
+if (exists("rule_d_models") && length(rule_d_models)) ci_details[model %in% rule_d_models, n_case_control_pairs := NA]   # Rule D
 # harrells C here is APPARENT (same-sample fit+eval); optimism/external validation downstream.
 fwrite(ci_details, file.path(opt$outdir, paste0(prefix, "harrells_ci_details.csv"))); cat("✓", paste0(prefix, "harrells_ci_details.csv"), "\n")
 
@@ -2862,6 +3074,7 @@ if (opt$calculate_uno && exists("uno_results")) {
     uno_method  = sapply(uno_results, `[[`, "method"),
     uno_tau     = sapply(uno_results, `[[`, "tau")
   )
+  uno_details <- .apply_quantile_gate(uno_details, c("uno_c","uno_ci_lower","uno_ci_upper","uno_se","uno_tau"))
   fwrite(uno_details, file.path(opt$outdir, paste0(prefix, "uno_cindex_details.csv"))); cat("✓", paste0(prefix, "uno_cindex_details.csv"), "\n")
 }
 

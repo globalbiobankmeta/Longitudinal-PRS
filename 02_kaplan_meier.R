@@ -70,6 +70,20 @@ required_packages <- c("optparse", "data.table", "survival", "splines", "ggplot2
                        "scales", "RColorBrewer")  # Cairo omitted (optional; grDevices fallback in save_km)
 invisible(lapply(required_packages, load_package))
 
+# Shared helpers (scheme_horizon_gate & co., identical in stage 06). Sourced before this
+# script's own helpers, so any local definition below takes precedence.
+.this_dir <- local({
+  env_dir <- Sys.getenv("PRS_SCRIPT_DIR", unset = "")
+  if (nzchar(env_dir)) normalizePath(env_dir, winslash = "/", mustWork = TRUE) else {
+    fa <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
+    if (!length(fa)) normalizePath(getwd(), winslash = "/", mustWork = TRUE)
+    else dirname(normalizePath(gsub("~+~", " ", sub("^--file=", "", fa[[1]]), fixed = TRUE), winslash = "/", mustWork = TRUE))
+  }
+})
+.utils <- file.path(.this_dir, "prs_risk_utils.R")
+if (!file.exists(.utils)) stop("Required helper not found: ", .utils, "\n  prs_risk_utils.R must sit beside this script.")
+source(.utils)
+
 # Disclosure helper (identical to prs_risk_utils::suppress_small_cells; inlined
 # because this script does not source that file). Suppresses a row when ANY count
 # column is a small non-zero integer (1..threshold-1), NA-ing counts + estimates.
@@ -84,6 +98,50 @@ suppress_small_cells <- function(x, count_cols, threshold = 10L, estimate_cols =
   x[, minimum_cell_count_pass := !small]
   if (any(small)) for (cc in unique(c(count_cols, estimate_cols))) x[small, (cc) := NA]
   x[]
+}
+
+# TRUE where v is a count that may not be published (1..thr-1). 0 / NA / >= thr pass.
+is_small_count <- function(v, thr) { v <- suppressWarnings(as.numeric(v)); is.finite(v) & v > 0 & v < thr }
+
+# Disclosure Rule G inputs: per group (and per horizon h) the group size N and the
+# CUMULATIVE events D(h) = #events with time <= h (h = Inf -> total events). reason is
+# "group_n" / "group_events" for a failing group, NA otherwise; cell_fail flags a horizon
+# at which ANY group of the scheme fails (Rule P: the groups partition the cohort).
+gate_groups <- function(data, time_col, status_col, group_col, thr, horizons = Inf) {
+  grp <- as.character(data[[group_col]]); ok <- !is.na(grp)
+  tt <- data[[time_col]][ok]; ev <- data[[status_col]][ok] == 1; grp <- grp[ok]
+  g <- rbindlist(lapply(horizons, function(h)
+    data.table(group = grp, e = ev & tt <= h)[, .(N = .N, D = sum(e, na.rm = TRUE)), by = group][, horizon := h]))
+  g[, reason := fifelse(is_small_count(N, thr), "group_n",
+                fifelse(is_small_count(D, thr), "group_events", NA_character_))]
+  g[, cell_fail := any(!is.na(reason)), by = horizon][]
+}
+
+# Disclosure Rules G + P: blank blank_cols on every row of a failing partition cell
+# (horizon). hcol = result column holding the horizon (NULL -> one cell, gate's first
+# horizon). Rows already failing (minimum_cell_count_pass FALSE from suppress_small_cells)
+# are kept failing and, with propagate = TRUE, fail their whole cell too, because the
+# other groups plus a published total would otherwise recover the blanked cell.
+apply_rule_gp <- function(res, gate, blank_cols, hcol = NULL, propagate = TRUE) {
+  if (!nrow(res)) return(res)
+  res[, hkey__ := if (is.null(hcol)) gate$horizon[1] else as.numeric(get(hcol))]
+  res[, gkey__ := as.character(group)]
+  prev_pass <- if ("minimum_cell_count_pass" %in% names(res)) res$minimum_cell_count_pass %in% TRUE else rep(TRUE, nrow(res))
+  prev_reason <- if ("suppression_reason" %in% names(res)) res$suppression_reason else rep(NA_character_, nrow(res))
+  res[, `:=`(g_reason__ = NA_character_, g_cf__ = FALSE)]
+  res[gate, on = .(hkey__ = horizon, gkey__ = group), g_reason__ := i.reason]
+  cf <- unique(gate[, .(horizon, cell_fail)])
+  res[cf, on = .(hkey__ = horizon), g_cf__ := i.cell_fail]
+  res[, prev_fail__ := !prev_pass]
+  if (propagate) res[, g_cf__ := g_cf__ | any(prev_fail__), by = hkey__]
+  res[, suppression_reason := fifelse(!is.na(prev_reason), prev_reason,
+                              fifelse(!is.na(g_reason__), g_reason__,
+                              fifelse(prev_fail__, "small_cell",
+                              fifelse(g_cf__, "partition", NA_character_))))]
+  res[, minimum_cell_count_pass := prev_pass & !g_cf__ & is.na(g_reason__)]
+  for (cc in intersect(blank_cols, names(res))) res[minimum_cell_count_pass == FALSE, (cc) := NA]
+  res[, c("hkey__", "gkey__", "g_reason__", "g_cf__", "prev_fail__") := NULL]
+  res[]
 }
 
 # ==============================================================================
@@ -138,10 +196,10 @@ option_list <- list(
   # Output
   make_option("--score_role", type="character", default="all",
               help=paste("Which PRS drives the displays: 'all' (default), or a comma-separated",
-                         "subset of onset,outcome,progression. The legacy behaviour was the",
+                         "subset of onset,outcome,progression,progression_adj. The legacy behaviour was the",
                          "primary score only, which is the ONSET PRS.")),
   make_option("--min_cell_count", type="integer", default=10,
-              help="Disclosure: blank risk-table counts for groups below this at-risk [default: 10]"),
+              help="Disclosure threshold T: smallest publishable non-zero count (counts 1..T-1 are suppressed or made non-derivable; rules G/P/D/I, see the guide section 8) [default: 10]"),
   make_option("--role_quantiles", type="character", default="Q5,Q10",
               help=paste("Quantile schemes emitted per role [default: Q5,Q10]. 'all' emits every",
                          "scheme for every role. Extreme-tail schemes are always kept on the",
@@ -387,7 +445,8 @@ perform_logrank_test <- function(data, time_col, status_col, group_col) {
 }
 
 # NEW: Calculate percentile survival times
-calculate_percentile_survival <- function(data, time_col, status_col, group_col, percentiles = c(25, 50, 75)) {
+calculate_percentile_survival <- function(data, time_col, status_col, group_col, percentiles = c(25, 50, 75),
+                                          min_cell_count = 10L) {
   formula_str <- sprintf("Surv(%s, %s) ~ %s", time_col, status_col, group_col)
   fit <- survfit(as.formula(formula_str), data=data)
   
@@ -442,7 +501,33 @@ calculate_percentile_survival <- function(data, time_col, status_col, group_col,
     results_list[[i]] <- result
   }
   
-  return(rbindlist(results_list))
+  out <- rbindlist(results_list)
+  # Disclosure Rule G (group N and TOTAL group events, percentiles are not tied to a
+  # horizon) + Rule P (one partition cell per scheme: any failing group blanks all).
+  gate <- gate_groups(data, time_col, status_col, group_col, min_cell_count)
+  out <- apply_rule_gp(out, gate, blank_cols = c("time", "lcl", "ucl"))
+  # A published percentile time t also says "the group had D_g(t) events by t"
+  # (e.g. the 25th percentile of a 30-person group ~ 7 events), so Rule G applies at
+  # each published time (estimate and CI bounds) too; Rule P per percentile.
+  timing_fail <- time_events_fail(out, data, time_col, status_col, group_col, min_cell_count)
+  if (any(timing_fail)) {
+    bad_p <- unique(out$percentile[timing_fail])
+    out[percentile %in% bad_p, `:=`(time = NA_real_, lcl = NA_real_, ucl = NA_real_,
+                                    minimum_cell_count_pass = FALSE,
+                                    suppression_reason = fifelse(is.na(suppression_reason), "time_events", suppression_reason))]
+  }
+  out[]
+}
+
+# TRUE for rows whose published time / lcl / ucl falls where the group's cumulative
+# events D_g(t) are 1..T-1 (Rule G at the reported time).
+time_events_fail <- function(res, data, time_col, status_col, group_col, thr, cols = c("time", "lcl", "ucl")) {
+  gg <- as.character(data[[group_col]]); tt <- data[[time_col]]; ev <- data[[status_col]] == 1
+  vapply(seq_len(nrow(res)), function(i) {
+    g <- as.character(res$group[i])
+    ts <- unlist(res[i, intersect(cols, names(res)), with = FALSE]); ts <- ts[is.finite(ts)]
+    any(vapply(ts, function(t) is_small_count(sum(ev & gg == g & tt <= t, na.rm = TRUE), thr), logical(1)))
+  }, logical(1))
 }
 
 # NEW: Calculate RMST manually from KM curve
@@ -472,8 +557,16 @@ calculate_rmst_from_curve <- function(times, surv, tau) {
 }
 
 # NEW: Calculate RMST with bootstrap SE
+# Stable per-stratification RNG seed (a function of the name only).
+scheme_seed <- function(name) {
+  v <- utf8ToInt(name)
+  as.integer((20261130 + sum(v * seq_along(v))) %% 2147483647L)
+}
+
 calculate_rmst <- function(data, time_col, status_col, group_col, tau = NULL, n_boot = 200,
-                           reference_label = NULL, min_at_risk = 10L) {
+                           reference_label = NULL, min_at_risk = 10L, min_cell_count = 10L) {
+  # Disclosure: the at-risk support floor is a reliability floor, so it is max(10, T).
+  min_at_risk <- as.integer(max(min_at_risk, min_cell_count))
   # If tau is NULL, use maximum follow-up time
   if (is.null(tau)) {
     tau <- max(data[[time_col]], na.rm = TRUE)
@@ -501,16 +594,51 @@ calculate_rmst <- function(data, time_col, status_col, group_col, tau = NULL, n_
   }
 
   results_list <- list()
+  formula_str <- sprintf("Surv(%s, %s) ~ %s", time_col, status_col, group_col)
+  fit <- survfit(as.formula(formula_str), data=data)
+
+  # Bootstrap replicates, drawn ONCE and evaluated at every tau: boot_all[b, group, tau].
+  # (Each tau used to draw its own n_boot resamples, i.e. one survfit per replicate
+  # per tau; the estimator is unchanged, the cost is divided by the number of taus.)
+  # Groups are keyed by LABEL, not position: a replicate can miss a small group
+  # (extreme tails), which must not shift later groups into the wrong column.
+  boot_all <- NULL
+  if (n_boot > 0 && !is.null(fit$strata) && length(fit$strata) > 1) {
+    glab <- gsub("^.*=", "", names(fit$strata))
+    boot_all <- array(NA_real_, dim = c(n_boot, length(glab), length(tau)),
+                      dimnames = list(NULL, glab, as.character(tau)))
+    # Each replicate = the same resample as before (sample(1:n, replace=TRUE)), expressed as
+    # integer case weights on a 3-column copy: the Kaplan-Meier estimate with frequency weights
+    # equals the one on duplicated rows, without copying the full data per replicate.
+    d0 <- as.data.frame(data)[, c(time_col, status_col, group_col)]
+    n0 <- nrow(d0)
+    tryCatch({
+      for (b in 1:n_boot) {
+        d0$.bw <- tabulate(sample(1:n0, replace = TRUE), n0)
+        boot_fit <- survfit(as.formula(formula_str), data = d0[d0$.bw > 0, ], weights = .bw, conf.type = "none")
+        if (is.null(boot_fit$strata)) next
+        b_names  <- gsub("^.*=", "", names(boot_fit$strata))
+        b_cumsum <- c(0, cumsum(boot_fit$strata))
+        for (i in seq_along(b_names)) {
+          col <- match(b_names[i], glab)
+          if (is.na(col)) next                      # group not in the original fit
+          idx_start <- b_cumsum[i] + 1
+          idx_end   <- b_cumsum[i + 1]
+          if (idx_end < idx_start) next
+          times_i <- boot_fit$time[idx_start:idx_end]
+          surv_i  <- boot_fit$surv[idx_start:idx_end]
+          for (k in seq_along(tau)) boot_all[b, col, k] <- calculate_rmst_from_curve(times_i, surv_i, tau[k])
+        }
+      }
+    }, error = function(e) {
+      # If the bootstrap fails, SEs stay NA (as before)
+      boot_all <<- NULL
+    })
+  }
 
   for (t in tau) {
     boot_rmst_keep <- NULL   # reset per tau: never reuse a previous tau's matrix
-    # Fit survfit
-    formula_str <- sprintf("Surv(%s, %s) ~ %s", time_col, status_col, group_col)
-    fit <- survfit(as.formula(formula_str), data=data)
-    # Fit survfit
-    formula_str <- sprintf("Surv(%s, %s) ~ %s", time_col, status_col, group_col)
-    fit <- survfit(as.formula(formula_str), data=data)
-    
+
     # Calculate RMST for each group
     if (is.null(fit$strata)) {
       # Single group
@@ -548,55 +676,17 @@ calculate_rmst <- function(data, time_col, status_col, group_col, tau = NULL, n_
       result <- rbindlist(group_results)
     }
     
-    # Bootstrap for SE (simplified - just use percentile method for CI)
-    # For computational efficiency, use analytical approximation
-    # SE ≈ sqrt(Var(RMST)) can be estimated from survival curve variance
-    # For now, use Greenwood's formula approximation
-    
-    # Simple bootstrap approach for SE estimation
-    if (nrow(result) > 1 && n_boot > 0) {
-      tryCatch({
-        # Columns are keyed by GROUP LABEL, not position. Previously the loop
-        # walked seq_along(strata_names) against the replicate's own strata
-        # order, so a replicate missing a group (small strata, extreme tails)
-        # shifted every later column into the wrong group's SE.
-        boot_rmst <- matrix(NA_real_, nrow = n_boot, ncol = nrow(result),
-                            dimnames = list(NULL, as.character(result$group)))
-
-        for (b in 1:n_boot) {
-          # Bootstrap sample
-          boot_idx <- sample(1:nrow(data), replace = TRUE)
-          boot_data <- data[boot_idx, ]
-
-          # Fit and calculate RMST
-          boot_fit <- survfit(as.formula(formula_str), data=boot_data)
-
-          if (!is.null(boot_fit$strata)) {
-            b_names  <- gsub("^.*=", "", names(boot_fit$strata))
-            b_cumsum <- c(0, cumsum(boot_fit$strata))
-            for (i in seq_along(b_names)) {
-              col <- match(b_names[i], colnames(boot_rmst))
-              if (is.na(col)) next                      # group not in the original fit
-              idx_start <- b_cumsum[i] + 1
-              idx_end   <- b_cumsum[i + 1]
-              if (idx_end >= idx_start) {
-                times_i <- boot_fit$time[idx_start:idx_end]
-                surv_i  <- boot_fit$surv[idx_start:idx_end]
-                boot_rmst[b, col] <- calculate_rmst_from_curve(times_i, surv_i, t)
-              }
-            }
-          }
-        }
-
-        # Calculate SE from bootstrap
-        result[, rmst_se := apply(boot_rmst, 2, sd, na.rm = TRUE)]
-        # Keep the replicate-level matrix so the DIFFERENCE can be formed within
-        # each replicate below (paired), rather than combining two marginal SEs.
-        boot_rmst_keep <- boot_rmst
-      }, error = function(e) {
-        # If bootstrap fails, leave SE as NA
-        result[, rmst_se := NA_real_]
-      })
+    # Bootstrap SE from this tau's slice of the shared replicates (columns in the
+    # order of result$group).
+    if (nrow(result) > 1 && !is.null(boot_all)) {
+      boot_rmst <- matrix(boot_all[, , match(t, tau)], nrow = n_boot,
+                          dimnames = list(NULL, dimnames(boot_all)[[2]]))
+      boot_rmst <- boot_rmst[, match(as.character(result$group), colnames(boot_rmst)), drop = FALSE]
+      colnames(boot_rmst) <- as.character(result$group)
+      result[, rmst_se := apply(boot_rmst, 2, sd, na.rm = TRUE)]
+      # Keep the replicate-level matrix so the DIFFERENCE can be formed within
+      # each replicate below (paired), rather than combining two marginal SEs.
+      boot_rmst_keep <- boot_rmst
     }
     
     # Add confidence intervals
@@ -648,7 +738,14 @@ calculate_rmst <- function(data, time_col, status_col, group_col, tau = NULL, n_
     results_list[[length(results_list) + 1]] <- result
   }
   
-  return(rbindlist(results_list))
+  out <- rbindlist(results_list, fill = TRUE)
+  # Disclosure Rule G (group N and events by tau) + Rule P per tau: if any group fails
+  # at tau, every group's RMST and every rmst_diff row (each involves the reference too)
+  # at that tau is blanked.
+  gate <- gate_groups(data, time_col, status_col, group_col, min_cell_count, horizons = unique(out$tau))
+  apply_rule_gp(out, gate, hcol = "tau",
+                blank_cols = c("rmst", "rmst_se", "rmst_lcl", "rmst_ucl", "rmst_diff", "rmst_diff_se",
+                               "rmst_diff_lcl", "rmst_diff_ucl", "rmst_diff_pval"))
 }
 
 # NEW: Log-rank trend test
@@ -701,7 +798,8 @@ perform_trend_test <- function(data, time_col, status_col, group_col) {
 }
 
 # NEW: Pairwise log-rank comparisons
-perform_pairwise_comparisons <- function(data, time_col, status_col, group_col, method = "holm") {
+perform_pairwise_comparisons <- function(data, time_col, status_col, group_col, method = "holm",
+                                         min_cell_count = 10L) {
   groups <- sort(unique(data[[group_col]]))
   n_groups <- length(groups)
   
@@ -751,11 +849,29 @@ perform_pairwise_comparisons <- function(data, time_col, status_col, group_col, 
     results[, p_adjusted := p_value]
   }
   
+  # Disclosure: n1/n2/events1/events2 are raw group counts -> suppress_small_cells with
+  # chisq/p as estimates, then Rule G (group N, total events) + Rule P per scheme: if any
+  # group of the scheme fails, blank counts and statistics of ALL its pairwise rows
+  # (published n/events of the other groups would recover the failing group's).
+  cnt <- c("n1", "n2", "events1", "events2"); est <- c("chisq", "p_value", "p_adjusted")
+  suppress_small_cells(results, count_cols = cnt, threshold = min_cell_count, estimate_cols = est)
+  gate <- gate_groups(data, time_col, status_col, group_col, min_cell_count)
+  rsn <- gate[!is.na(reason), reason]
+  results[, suppression_reason := fifelse(minimum_cell_count_pass, NA_character_, "small_cell")]
+  if (any(gate$cell_fail) || any(!results$minimum_cell_count_pass)) {
+    for (cc in c(cnt, est)) results[, (cc) := NA]
+    results[, suppression_reason := fifelse(!is.na(suppression_reason), suppression_reason,
+                                    fifelse(as.character(group1) %in% gate[!is.na(reason), group] |
+                                            as.character(group2) %in% gate[!is.na(reason), group],
+                                            rsn[1], "partition"))]
+    results[, minimum_cell_count_pass := FALSE]
+  }
   return(results)
 }
 
 # NEW: Calculate incidence rates
-calculate_incidence_rates <- function(data, time_col, status_col, group_col) {
+calculate_incidence_rates <- function(data, time_col, status_col, group_col, reference_label = NULL,
+                                      min_cell_count = 10L) {
   # Calculate person-years and events by group
   data_temp <- copy(data)
   
@@ -775,17 +891,32 @@ calculate_incidence_rates <- function(data, time_col, status_col, group_col) {
   results[, ir_lcl := (qchisq(0.025, 2*events) / (2*person_years)) * 1000]
   results[, ir_ucl := (qchisq(0.975, 2*(events+1)) / (2*person_years)) * 1000]
   
-  # Calculate rate ratios (using first group as reference)
+  # Rate ratios vs the scheme's REFERENCE group, resolved by label as in
+  # calculate_rmst() (quantile objects carry $reference: "Q1" / "Middle"). It was row
+  # 1, i.e. whichever group data.table's by= met first in the data.
   if (nrow(results) > 1) {
-    ref_rate <- results[1, incidence_rate]
+    ref_row <- if (!is.null(reference_label) &&
+                   !is.na(match(as.character(reference_label), as.character(results$group))))
+                 match(as.character(reference_label), as.character(results$group)) else 1L
+    ref_rate <- results[ref_row, incidence_rate]
+    ref_events <- results[ref_row, events]
     results[, rate_ratio := incidence_rate / ref_rate]
     
     # Calculate RR confidence intervals using log transformation
-    results[, rr_lcl := exp(log(rate_ratio) - 1.96 * sqrt(1/events + 1/results[1, events]))]
-    results[, rr_ucl := exp(log(rate_ratio) + 1.96 * sqrt(1/events + 1/results[1, events]))]
+    results[, rr_lcl := exp(log(rate_ratio) - 1.96 * sqrt(1/events + 1/ref_events))]
+    results[, rr_ucl := exp(log(rate_ratio) + 1.96 * sqrt(1/events + 1/ref_events))]
   }
   
-  return(results)
+  # Disclosure: suppress small n / events (and their derived rates, which would
+  # back-reveal the count from person-years), then Rule G + Rule P per scheme: the RR CI
+  # width 1/events + 1/ref_events lets a suppressed reference's events be solved from any
+  # published row, and group counts sum to the cohort total, so all-or-none.
+  suppress_small_cells(results, count_cols = c("n", "events"), threshold = min_cell_count)
+  results[, suppression_reason := fifelse(minimum_cell_count_pass, NA_character_, "small_cell")]
+  gate <- gate_groups(data, time_col, status_col, group_col, min_cell_count)
+  apply_rule_gp(results, gate,
+                blank_cols = c("n", "events", "person_years", "mean_follow_up", "incidence_rate",
+                               "ir_lcl", "ir_ucl", "rate_ratio", "rr_lcl", "rr_ucl"))
 }
 
 create_risk_table <- function(data, time_col, status_col, group_col, times, min_cell_count = 10L) {
@@ -794,9 +925,14 @@ create_risk_table <- function(data, time_col, status_col, group_col, times, min_
 
   risk_summary <- summary(fit, times=times)
 
+  # Label rows FROM the summary (BBJ bug): summary(survfit, times=) returns rows
+  # stratum-major and omits times beyond a stratum's follow-up, so the old
+  # rep(strata, times=) / rep(times, each=) labels attached rows to the wrong group/time.
+  strata_lab <- if (is.null(risk_summary$strata)) rep("Overall", length(risk_summary$time))
+                else sub("^.*?=", "", as.character(risk_summary$strata))
   result <- data.table(
-    group = rep(gsub("^.*=", "", names(fit$strata)), times=length(times)),
-    time = rep(times, each=length(fit$strata)),
+    group = strata_lab,
+    time = risk_summary$time,
     n_risk = risk_summary$n.risk,
     n_event = risk_summary$n.event,
     n_censor = risk_summary$n.censor,
@@ -804,13 +940,52 @@ create_risk_table <- function(data, time_col, status_col, group_col, times, min_
     surv_lower = risk_summary$lower,
     surv_upper = risk_summary$upper
   )
-  # Disclosure: suppress when ANY reported count (at-risk, events, censored) is a
-  # small non-zero integer, not only n_risk — n_risk=100 with n_event=2 still
-  # discloses the 2. Blanks the counts and the survival estimates.
-  suppress_small_cells(result,
-                       count_cols = c("n_risk","n_event","n_censor"),
-                       threshold = min_cell_count,
-                       estimate_cols = c("surv","surv_lower","surv_upper"))
+  # Cumulative events by t: summary(, times=) n.event counts events in the interval
+  # since the previous requested time, so D_g(t) = cumsum within stratum. Group N = fit$n.
+  result[, cum_events := cumsum(n_event), by = group]
+  grp_n <- if (is.null(fit$strata)) setNames(fit$n, "Overall")
+           else setNames(fit$n, sub("^.*?=", "", names(fit$strata)))
+  # Keep the group x time grid stable: a stratum with no follow-up left at t has no row
+  # in the summary; add it back (estimates NA, n_risk 0) so consumers see every cell.
+  grid <- CJ(group = names(grp_n), time = sort(unique(times)), sorted = FALSE)
+  result <- result[grid, on = .(group, time)]
+  result[is.na(n_risk), n_risk := 0]
+  result[, n_group := as.numeric(grp_n[group])]
+  result[is.na(cum_events), cum_events := {
+    tt <- data[[time_col]]; ev <- data[[status_col]] == 1; gg <- as.character(data[[group_col]])
+    mapply(function(g, t) sum(ev & gg == g & tt <= t, na.rm = TRUE), group, time)
+  }]
+  # The per-interval n_event / n_censor (counts between consecutive requested times)
+  # are not published: they are routinely 1..T-1 and add nothing beyond cum_events.
+  result[, c("n_event", "n_censor") := NULL]
+  setcolorder(result, c("group", "time", "n_group", "n_risk", "cum_events"))
+  cnt <- c("n_group", "n_risk", "cum_events")
+  est <- c("surv", "surv_lower", "surv_upper")
+  # Rule G inputs, taken before any blanking.
+  gate <- result[, .(group, horizon = time, N = n_group, D = cum_events)]
+  gate[, reason := fifelse(is_small_count(N, min_cell_count), "group_n",
+                   fifelse(is_small_count(D, min_cell_count), "group_events", NA_character_))]
+  gate[, cell_fail := any(!is.na(reason)), by = horizon]
+  # Disclosure Rule G (N_g, cumulative D_g(t)) + Rule P per time: if any group fails at
+  # t, all groups' counts and estimates at t are blanked (the groups partition the
+  # cohort, whose totals are published elsewhere).
+  apply_rule_gp(result, gate, blank_cols = c(cnt, est), hcol = "time")
+  # Counts on passing rows: a small n_risk is blanked on its own (estimates kept: they
+  # passed Rule G), and Rule D — within a group, n_risk and cum_events are published
+  # only if they differ from the previously PUBLISHED value by 0 or >= T, so no
+  # interval count (events, or events + censored) of 1..T-1 can be recovered by
+  # differencing consecutive times.
+  result[is_small_count(n_risk, min_cell_count), n_risk := NA]
+  setorder(result, group, time)
+  # Seeds: n_risk starts from the published group N (N - n_risk(t1) = people leaving
+  # before t1); cum_events starts from 0 (already gated by Rule G).
+  rule_d <- function(v, last = NA_real_) {
+    for (i in seq_along(v)) if (!is.na(v[i])) {
+      if (!is.na(last) && is_small_count(abs(v[i] - last), min_cell_count)) v[i] <- NA else last <- v[i]
+    }
+    v }
+  result[, `:=`(n_risk = rule_d(n_risk, suppressWarnings(max(n_group, na.rm = TRUE))),
+                cum_events = rule_d(cum_events, 0)), by = group]
   return(result)
 }
 
@@ -867,8 +1042,8 @@ get_palette <- function(pal_str, k) {
 
 plot_km_with_risktable <- function(data, time_col, status_col, group_col,
                                    entry_col = NULL, title = "", breaks_by = NULL,
-                                   conf_int = TRUE, pval_text = NULL, palette = "Dark2",
-                                   trunc_prop = 0.05, trunc_n = 10) {
+                                   conf_int = TRUE, pval = FALSE, palette = "Dark2",
+                                   trunc_prop = 0.05, trunc_n = 10, min_cell_count = 10L) {
   
   stopifnot(time_col %in% names(data), status_col %in% names(data), group_col %in% names(data))
   if (!is.null(entry_col) && !entry_col %in% names(data)) entry_col <- NULL
@@ -880,14 +1055,81 @@ plot_km_with_risktable <- function(data, time_col, status_col, group_col,
     GROUP  = factor(data[[group_col]])
   )
   if (!is.null(entry_col)) df$ENTRY <- data[[entry_col]]
+  df <- df[!is.na(df$GROUP), , drop = FALSE]
   
   # ---- FIT KM with a *literal* formula (no variables, no as.formula) ----
-  if (!is.null(entry_col)) {
-    fit <- survival::survfit(Surv(ENTRY, TIME, STATUS) ~ GROUP, data = df)
-  } else {
-    fit <- survival::survfit(Surv(TIME, STATUS) ~ GROUP, data = df)
+  fit_km <- function(df) {
+    if (!is.null(entry_col)) survival::survfit(Surv(ENTRY, TIME, STATUS) ~ GROUP, data = df)
+    else                     survival::survfit(Surv(TIME, STATUS) ~ GROUP, data = df)
   }
-  
+
+  # Robust truncation time
+  compute_trunc_time <- function(fit, min_prop = 0.05, min_n = 10) {
+    ss <- summary(fit)
+    if (is.null(fit$strata)) {
+      n0 <- max(ss$n.risk, na.rm = TRUE)
+      ok <- (ss$n.risk >= min_n) & (ss$n.risk / n0 >= min_prop)
+      return(if (any(ok)) max(ss$time[ok], na.rm = TRUE) else 0)
+    }
+    strata_names <- names(fit$strata)
+    idx <- as.integer(factor(ss$strata, levels = strata_names))
+    n0_per <- as.numeric(fit$n)
+    prop <- ss$n.risk / n0_per[idx]
+    ok <- (ss$n.risk >= min_n) & (prop >= min_prop)
+    # Disclosure Rule F: a stratum with NO qualifying time gives 0 (plot skipped). The
+    # old code fell back to max(time) (whole range) or ignored that stratum.
+    last_ok <- vapply(seq_along(strata_names), function(k) {
+      v <- ss$time[ok & idx == k]; if (length(v)) max(v) else 0 }, numeric(1))
+    min(last_ok)
+  }
+
+  # Disclosure Rule F: drop every group failing Rule G (N_g or events by the last
+  # plotted time t_cut); t_cut is the last time every plotted group still has
+  # n_at_risk >= trunc_n (>= T at the call sites). Iterate because dropping a group can
+  # move t_cut. Fewer than 2 passing groups -> no figure (NULL).
+  thr <- min_cell_count; t_cut <- Inf; converged <- FALSE; any_dropped <- FALSE
+  for (iter in 1:10) {
+    gg <- as.character(df$GROUP); ev <- df$STATUS == 1
+    g <- data.table(group = gg, e = ev & df$TIME <= t_cut)[, .(N = .N, D = sum(e)), by = group]
+    bad <- g[is_small_count(N, thr) | is_small_count(D, thr), group]
+    if (length(bad)) {
+      any_dropped <- TRUE
+      cat("    Rule F: omitting group(s) failing Rule G from the figure:", paste(bad, collapse = ", "), "\n")
+      df <- df[!(as.character(df$GROUP) %in% bad), , drop = FALSE]
+    }
+    df$GROUP <- droplevels(df$GROUP)
+    if (nlevels(df$GROUP) < 2) { cat("    Rule F: < 2 groups pass Rule G; figure skipped.\n"); return(NULL) }
+    fit <- fit_km(df)
+    t_new <- compute_trunc_time(fit, min_prop = trunc_prop, min_n = trunc_n)
+    if (!is.finite(t_new) || t_new <= 0) { cat("    Rule F: no time with every group at risk >= ", trunc_n,
+                                                "; figure skipped.\n", sep = ""); return(NULL) }
+    if (!length(bad) && identical(t_new, t_cut)) { converged <- TRUE; break }
+    t_cut <- t_new
+  }
+  if (!converged) { cat("    Rule F: group gate did not stabilise; figure skipped.\n"); return(NULL) }
+
+  # Numbers-at-risk table only if every displayed cell is 0 or >= T at the break times.
+  bt <- if (!is.null(breaks_by) && is.finite(breaks_by) && breaks_by > 0) seq(0, t_cut, by = breaks_by)
+        else pretty(c(0, t_cut))
+  bt <- bt[bt <= t_cut]
+  nr <- summary(fit, times = bt, extend = TRUE)$n.risk
+  # If a group was omitted, the displayed groups' at-risk numbers plus the published
+  # cohort N would recover the omitted group's (possibly small) N: drop the table too.
+  show_rt <- !any(is_small_count(nr, thr)) && !any_dropped
+  if (!show_rt) cat("    Rule F: numbers-at-risk table dropped (",
+                    if (any_dropped) "a group was omitted" else paste0("a displayed cell is 1..", thr - 1), ").\n", sep = "")
+
+  # Log-rank p for the groups actually displayed (and the plotted subset), not the
+  # whole-cohort test (stratified figures used to show the cohort p).
+  pval_text <- NULL
+  if (isTRUE(pval)) {
+    sd_obj <- tryCatch(survival::survdiff(Surv(TIME, STATUS) ~ GROUP, data = df), error = function(e) NULL)
+    if (!is.null(sd_obj)) {
+      p <- pchisq(sd_obj$chisq, length(sd_obj$n) - 1, lower.tail = FALSE)
+      if (is.finite(p)) pval_text <- paste0("Log-rank p = ", format.pval(p, digits = 3))
+    }
+  }
+
   # Palette
   if (!requireNamespace("RColorBrewer", quietly = TRUE)) stop("Please install RColorBrewer")
   K <- if (is.null(fit$strata)) 1L else length(fit$strata)
@@ -909,31 +1151,12 @@ plot_km_with_risktable <- function(data, time_col, status_col, group_col,
     scales::hue_pal()(K)
   }
   
-  # Robust truncation time
-  compute_trunc_time <- function(fit, min_prop = 0.05, min_n = 10) {
-    ss <- summary(fit)
-    if (is.null(fit$strata)) {
-      n0 <- max(ss$n.risk, na.rm = TRUE)
-      ok <- (ss$n.risk >= min_n) & (ss$n.risk / n0 >= min_prop)
-      return(ifelse(any(ok), max(ss$time[ok], na.rm = TRUE), max(ss$time, na.rm = TRUE)))
-    }
-    strata_names <- names(fit$strata)
-    idx <- as.integer(factor(ss$strata, levels = strata_names))
-    n0_per <- as.numeric(fit$n)
-    prop <- ss$n.risk / n0_per[idx]
-    ok <- (ss$n.risk >= min_n) & (prop >= min_prop)
-    if (!any(ok)) return(max(ss$time, na.rm = TRUE))
-    last_ok_by <- tapply(ss$time[ok], idx[ok], function(x) if (length(x)) max(x) else 0)
-    if (any(unlist(last_ok_by) > 0)) min(unlist(last_ok_by)) else max(ss$time, na.rm = TRUE)
-  }
-  t_cut <- compute_trunc_time(fit, min_prop = trunc_prop, min_n = trunc_n)
-  
   # ---- PLOT (pass the same df so the risk table code has data) ----
   gp <- survminer::ggsurvplot(
     fit,
     data = df,
     conf.int = conf_int,
-    risk.table = TRUE,
+    risk.table = show_rt,
     risk.table.height = 0.22,
     break.time.by = breaks_by,
     xlim = c(0, t_cut),
@@ -1104,7 +1327,8 @@ for (q_name in quantiles_to_analyze) {
   # Percentile survival
   cat("  Calculating percentile survival times...\n")
   percentile_surv <- calculate_percentile_survival(DT, timeCol, statusCol, quant_col, 
-                                                   percentiles = survival_percentiles)
+                                                   percentiles = survival_percentiles,
+                                                   min_cell_count = opt$min_cell_count)
   percentile_surv[, quantile := q_name]
   all_percentile_surv[[q_name]] <- percentile_surv
   
@@ -1119,8 +1343,11 @@ for (q_name in quantiles_to_analyze) {
     # the first row of the RMST table.
     qo <- quantile_list[[q_name]]
     ref_lab <- if (!is.null(qo) && !is.null(qo$reference)) as.character(qo$reference) else NULL
+    # Seed from the stratification's name, so its bootstrap CIs are reproducible and
+    # do not depend on which other stratifications run before it.
+    set.seed(scheme_seed(q_name))
     rmst_result <- calculate_rmst(DT, timeCol, statusCol, quant_col, tau = rmst_tau, n_boot = n_boot,
-                                  reference_label = ref_lab)
+                                  reference_label = ref_lab, min_cell_count = opt$min_cell_count)
     # calculate_rmst() returns an EMPTY data.table when no tau has adequate follow-up in
     # every group (e.g. a 1% tail group with < 10 at risk, common when N is small). Guard
     # the store/print: printing rmst_result[, .(group, ...)] on the columnless table would
@@ -1161,13 +1388,14 @@ for (q_name in quantiles_to_analyze) {
   if (opt$pairwise_comparisons) {
     cat("  Performing pairwise comparisons...\n")
     pairwise_result <- perform_pairwise_comparisons(DT, timeCol, statusCol, quant_col, 
-                                                    method = opt$pairwise_method)
+                                                    method = opt$pairwise_method,
+                                                    min_cell_count = opt$min_cell_count)
     if (!is.null(pairwise_result)) {
       pairwise_result[, quantile := q_name]
       all_pairwise[[q_name]] <- pairwise_result
       
       # Print significant comparisons
-      sig_pairs <- pairwise_result[p_adjusted < 0.05]
+      sig_pairs <- pairwise_result[!is.na(p_adjusted) & p_adjusted < 0.05]
       if (nrow(sig_pairs) > 0) {
         cat("    Significant pairs (adjusted p < 0.05):\n")
         for (i in 1:nrow(sig_pairs)) {
@@ -1183,7 +1411,10 @@ for (q_name in quantiles_to_analyze) {
   # Incidence rates
   if (opt$incidence_rates) {
     cat("  Calculating incidence rates...\n")
-    incidence_result <- calculate_incidence_rates(DT, timeCol, statusCol, quant_col)
+    qo <- quantile_list[[q_name]]
+    ref_lab <- if (!is.null(qo) && !is.null(qo$reference)) as.character(qo$reference) else NULL
+    incidence_result <- calculate_incidence_rates(DT, timeCol, statusCol, quant_col, reference_label = ref_lab,
+                                                  min_cell_count = opt$min_cell_count)
     incidence_result[, quantile := q_name]
     all_incidence_rates[[q_name]] <- incidence_result
     
@@ -1211,6 +1442,35 @@ logrank_combined <- rbindlist(all_logrank, fill=TRUE)
 percentile_surv_combined <- rbindlist(all_percentile_surv, fill=TRUE)
 risk_table_combined <- rbindlist(all_risk_tables, fill=TRUE)
 
+# ------------------------------------------------------------------------------
+# Disclosure across horizons and nested schemes (scheme_horizon_gate, prs_risk_utils.R;
+# identical decisions in stage 06). A scheme is published at a horizon only if every
+# interval since its previous published horizon, for every group and every band between
+# nested groups on the same score (Bottom5% inside Bottom10% ...), has 0 or >= T events,
+# censorings and risk-set exits. Whole-follow-up totals (log-rank, pairwise, incidence
+# rates) use horizon Inf; percentile times are checked against the published horizons.
+# ------------------------------------------------------------------------------
+scheme_gate <- build_scheme_gate(DT, quantiles_to_analyze, metadata, risk_times, opt$min_cell_count, timeCol, statusCol)   # decided here; 05/06 reuse it
+if (!is.null(scheme_gate)) {
+  fwrite(scheme_gate, file.path(opt$outdir, paste0(prefix, "scheme_horizon_gate.csv")))
+  risk_table_combined <- apply_scheme_gate(risk_table_combined, scheme_gate, risk_table_combined$quantile, risk_table_combined$time,
+                                           c("n_risk", "cum_events", "surv", "surv_lower", "surv_upper"))
+  logrank_combined <- apply_scheme_gate(logrank_combined, scheme_gate, logrank_combined$quantile, Inf, c("chisq", "df", "p_value"))
+  if (nrow(percentile_surv_combined)) {
+    pfail <- vapply(seq_len(nrow(percentile_surv_combined)), function(i) {
+      r <- percentile_surv_combined[i]; mcol <- paste0("PRS_", r$quantile)
+      mem <- !is.na(DT[[mcol]]) & as.character(DT[[mcol]]) == as.character(r$group)
+      !all(vapply(c(r$time, r$lcl, r$ucl), function(tt) time_point_ok(DT[[timeCol]], DT[[statusCol]], mem, tt, scheme_gate, r$quantile, opt$min_cell_count), logical(1)))
+    }, logical(1))
+    if (any(pfail)) {   # rule P: the whole percentile of that scheme
+      bad_keys <- unique(percentile_surv_combined[pfail, paste(quantile, percentile)])
+      bi <- which(percentile_surv_combined[, paste(quantile, percentile)] %in% bad_keys)
+      percentile_surv_combined[bi, `:=`(time = NA_real_, lcl = NA_real_, ucl = NA_real_, minimum_cell_count_pass = FALSE,
+                                        suppression_reason = fifelse(is.na(suppression_reason), "time_vs_horizons", suppression_reason))]
+    }
+  }
+}
+
 fwrite(logrank_combined, file.path(opt$outdir, paste0(prefix, "logrank_tests.csv")))
 fwrite(percentile_surv_combined, file.path(opt$outdir, paste0(prefix, "percentile_survival.csv")))
 fwrite(risk_table_combined, file.path(opt$outdir, paste0(prefix, "risk_table.csv")))
@@ -1220,31 +1480,35 @@ cat("✓ Saved main results\n")
 # Save optional results
 if (length(all_rmst) > 0) {
   rmst_combined <- rbindlist(all_rmst, fill=TRUE)
+  rmst_combined <- apply_scheme_gate(rmst_combined, scheme_gate, rmst_combined$quantile, rmst_combined$tau,
+                                     c("rmst", "rmst_se", "rmst_lcl", "rmst_ucl", "rmst_diff", "rmst_diff_se",
+                                       "rmst_diff_lcl", "rmst_diff_ucl", "rmst_diff_pval"))
   fwrite(rmst_combined, file.path(opt$outdir, paste0(prefix, "rmst.csv")))
   cat("✓ Saved RMST results\n")
 }
 
 if (length(all_trend_tests) > 0) {
   trend_combined <- rbindlist(all_trend_tests, fill=TRUE)
+  trend_combined <- apply_scheme_gate(trend_combined, scheme_gate, trend_combined$quantile, Inf,
+                                      setdiff(names(trend_combined), c("quantile", "minimum_cell_count_pass", "suppression_reason")))
   fwrite(trend_combined, file.path(opt$outdir, paste0(prefix, "logrank_trend.csv")))
   cat("✓ Saved trend test results\n")
 }
 
 if (length(all_pairwise) > 0) {
   pairwise_combined <- rbindlist(all_pairwise, fill=TRUE)
+  pairwise_combined <- apply_scheme_gate(pairwise_combined, scheme_gate, pairwise_combined$quantile, Inf,
+                                         setdiff(names(pairwise_combined), c("quantile", "group1", "group2", "minimum_cell_count_pass", "suppression_reason")))
   fwrite(pairwise_combined, file.path(opt$outdir, paste0(prefix, "pairwise_comparisons.csv")))
   cat("✓ Saved pairwise comparison results\n")
 }
 
 if (length(all_incidence_rates) > 0) {
   incidence_combined <- rbindlist(all_incidence_rates, fill=TRUE)
-  # Disclosure: suppress a group with a small event count (and its derived rates,
-  # which would otherwise back-reveal the count from person-years).
-  suppress_small_cells(incidence_combined, count_cols = "events",
-                       threshold = opt$min_cell_count,
-                       estimate_cols = intersect(c("person_years","mean_follow_up","incidence_rate",
-                                                   "ir_lcl","ir_ucl","rate_ratio","rr_lcl","rr_ucl"),
-                                                 names(incidence_combined)))
+  incidence_combined <- apply_scheme_gate(incidence_combined, scheme_gate, incidence_combined$quantile, Inf,
+                                          setdiff(names(incidence_combined), c("quantile", "group", "minimum_cell_count_pass", "suppression_reason")))
+  # Disclosure: small-cell suppression (n, events) and Rules G/P are applied per scheme
+  # inside calculate_incidence_rates(), where the partition is known.
   fwrite(incidence_combined, file.path(opt$outdir, paste0(prefix, "incidence_rates.csv")))
   cat("✓ Saved incidence rate results\n")
 }
@@ -1288,17 +1552,20 @@ if (!is.null(opt$stratify_by)) {
         
         if (!quant_col %in% names(DT)) next
         
+        published_levels <- c()
         for (level in strata_levels) {
           subset_data <- DT[get(strata_var) == level]
           
-          if (nrow(subset_data) < 50 || sum(subset_data[[statusCol]]) < 10) {
+          # Reliability gate; the events floor is also a disclosure floor -> max(10, T).
+          if (nrow(subset_data) < 50 || sum(subset_data[[statusCol]]) < max(10, opt$min_cell_count)) {
             cat("  ", level, " ", q_name, ": insufficient data\n", sep="")
             next
           }
           
           logrank_strata <- perform_logrank_test(subset_data, timeCol, statusCol, quant_col)
           percentile_strata <- calculate_percentile_survival(subset_data, timeCol, statusCol, quant_col,
-                                                             percentiles = survival_percentiles)
+                                                             percentiles = survival_percentiles,
+                                                             min_cell_count = opt$min_cell_count)
           
           cat("  ", level, " ", q_name, ": χ²=", sprintf("%.2f", logrank_strata$chisq),
               ", p=", format.pval(logrank_strata$p_value, digits=3), "\n", sep="")
@@ -1317,8 +1584,36 @@ if (!is.null(opt$stratify_by)) {
             logrank_df = logrank_strata$df,
             logrank_p = logrank_strata$p_value
           )
+          # Disclosure Rule G (per PRS group within this stratum level: N and total
+          # events) + Rule P per (strata_var, level, quantile): any failing group blanks
+          # every group's counts, survival times and the level's log-rank statistics.
+          sg <- gate_groups(subset_data, timeCol, statusCol, quant_col, opt$min_cell_count)
+          strat_result[sg, on = "group", `:=`(n = i.N, events = i.D)]
+          strat_result <- apply_rule_gp(strat_result, sg,
+                                        blank_cols = c("n", "events", "survival_time", "survival_lcl",
+                                                       "survival_ucl", "logrank_chisq", "logrank_df", "logrank_p"))
+          if (all(strat_result$minimum_cell_count_pass)) published_levels <- c(published_levels, as.character(level))
+          # Carry the percentile-time check (time_events) from calculate_percentile_survival:
+          # those times are already NA there; flag the rows consistently (n/events stay).
+          tf <- !(percentile_strata$minimum_cell_count_pass %in% TRUE) & strat_result$minimum_cell_count_pass
+          if (any(tf)) strat_result[tf, `:=`(minimum_cell_count_pass = FALSE,
+                                             suppression_reason = percentile_strata$suppression_reason[tf])]
           
           all_stratified[[paste(strata_var, level, q_name, sep="_")]] <- strat_result
+        }
+        # Disclosure Rule P across stratum levels: published per-level group counts plus
+        # cohort group counts (incidence/pairwise tables) recover the complement (skipped
+        # or suppressed levels, NA stratum). If that complement has any group with a small
+        # N or event count, blank the n/events columns of every level of this scheme.
+        if (length(published_levels)) {
+          comp <- DT[!(as.character(get(strata_var)) %in% published_levels)]
+          cg <- if (nrow(comp)) gate_groups(comp, timeCol, statusCol, quant_col, opt$min_cell_count) else NULL
+          if (!is.null(cg) && any(cg$cell_fail)) {
+            for (lv in published_levels) {
+              k <- paste(strata_var, lv, q_name, sep="_")
+              all_stratified[[k]][, `:=`(n = NA, events = NA, suppression_reason = "complement_counts")]
+            }
+          }
         }
       }
       cat("\n")
@@ -1326,11 +1621,8 @@ if (!is.null(opt$stratify_by)) {
     
     if (length(all_stratified) > 0) {
       stratified_combined <- rbindlist(all_stratified, fill=TRUE)
-      # Disclosure: suppress small per-stratum count cells.
-      suppress_small_cells(stratified_combined,
-                           count_cols = intersect(c("n_risk","n_event","n_censor","N","Events","events"),
-                                                  names(stratified_combined)),
-                           threshold = opt$min_cell_count)
+      # Disclosure: Rules G/P were applied per (strata_var, level, quantile) above (the old
+      # suppress_small_cells call here checked columns that did not exist, a no-op).
       fwrite(stratified_combined, file.path(opt$outdir, paste0(prefix, "stratified_results.csv")))
       cat("✓ Saved stratified results\n\n")
     }
@@ -1426,14 +1718,7 @@ if (!opt$generate_plots) {
     
     cat("Plotting", q_name, "...\n")
     
-    # Title and (optional) p-value annotation
-    this_p <- tryCatch({
-      logrank_combined[quantile == q_name]$p_value[1]
-    }, error=function(e) NA_real_)
-    pval_text <- if (opt$show_pval && is.finite(this_p)) {
-      paste0("Log-rank p = ", format.pval(this_p, digits=3))
-    } else NULL
-    
+    # Log-rank p is computed inside plot_km_with_risktable() on the displayed groups.
     main_title <- paste0("KM by ", quant_col,
                          ifelse(nchar(opt$title_suffix)>0, paste0(" — ", opt$title_suffix), ""))
     
@@ -1446,11 +1731,14 @@ if (!opt$generate_plots) {
       title = main_title,
       breaks_by = opt$break_time_by,
       conf_int = opt$show_conf_int,
-      pval_text = pval_text,
+      pval = opt$show_pval,
       palette = opt$palette,
       trunc_prop = opt$min_at_risk_prop,
-      trunc_n = opt$min_at_risk_n
+      # Disclosure Rule F: truncation floor is at least T.
+      trunc_n = max(opt$min_at_risk_n, opt$min_cell_count),
+      min_cell_count = opt$min_cell_count
     )
+    if (is.null(gp)) { cat("  Skipped KM plot for", q_name, "(disclosure Rule F)\n"); next }
     
     outbase <- file.path(opt$outdir, paste0(prefix, "km_", q_name))
     save_km(gp, outbase, width=opt$plot_width, height=opt$plot_height, formats=plot_formats)
@@ -1468,14 +1756,10 @@ if (!opt$generate_plots) {
         if (!quant_col %in% names(DT)) next
         for (level in unique(DT[[strata_var]])) {
           subset_data <- DT[get(strata_var) == level]
-          if (nrow(subset_data) < 50 || sum(subset_data[[statusCol]]) < 5) next
-          
-          this_p <- tryCatch({
-            logrank_combined[quantile==q_name]$p_value[1]
-          }, error=function(e) NA_real_)
-          pval_text <- if (opt$show_pval && is.finite(this_p)) {
-            paste0("Log-rank p = ", format.pval(this_p, digits=3))
-          } else NULL
+          # Disclosure: the old >= 5 events floor -> T (Rule G per group is applied inside).
+          if (nrow(subset_data) < 50 || sum(subset_data[[statusCol]]) < opt$min_cell_count) next
+          # p-value now comes from the stratum's own log-rank test (inside the plot
+          # function); it used to show the whole-cohort p.
           
           title2 <- paste0("KM by ", quant_col, " — ", strata_var, "=", level,
                            ifelse(nchar(opt$title_suffix)>0, paste0(" — ", opt$title_suffix), ""))
@@ -1489,11 +1773,13 @@ if (!opt$generate_plots) {
             title = title2,
             breaks_by = opt$break_time_by,
             conf_int = opt$show_conf_int,
-            pval_text = pval_text,
+            pval = opt$show_pval,
             palette = opt$palette,
             trunc_prop = opt$min_at_risk_prop,
-            trunc_n = opt$min_at_risk_n
+            trunc_n = max(opt$min_at_risk_n, opt$min_cell_count),
+            min_cell_count = opt$min_cell_count
           )
+          if (is.null(gp)) { cat("  Skipped stratified KM:", strata_var, "=", level, "—", q_name, "(Rule F)\n"); next }
           
           outbase <- file.path(opt$outdir, paste0(prefix, "km_", q_name, "_", strata_var, "_", level))
           save_km(gp, outbase, width=opt$plot_width, height=opt$plot_height, formats=plot_formats)

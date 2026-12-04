@@ -183,5 +183,123 @@ ok("15.  censored-before-horizon are dropped", w15$n_dropped > 0 &&
      all(w15$w[d15$PHENO == 0 & d15$TIME <= h] == 0),
    sprintf("(dropped = %d, G(h) = %.4f)", w15$n_dropped, w15$G_at_horizon))
 
+# ------------------------------------------------------------------------------
+# Disclosure helpers (rules I / D): scheme_horizon_gate, cross_horizon_keep,
+# coarsen_attrition, merge_groups_for_disclosure.
+# ------------------------------------------------------------------------------
+suppressPackageStartupMessages(library(data.table))
+# 16. Randomised search: five nested schemes on one score (quintiles, deciles, 5/10/20% tails),
+#     tied integer times. From everything the gate publishes (group N; D(h) and n_risk(h) at
+#     published horizons; totals), no count 1..T-1 of a contiguous score range x time span x
+#     status may be a linear combination of published counts.
+leak_free <- function(seed, thr = 5, H = c(1, 2, 3, 5, 8)) {
+  set.seed(seed); N <- sample(c(200, 300, 400), 1)
+  r <- rank(rnorm(N), ties.method = "first") / N
+  ev <- rbinom(N, 1, runif(1, .1, .6)); tt <- sample(1:10, N, TRUE)
+  qcut <- function(k) paste0("Q", pmin(k, ceiling(r * k)))
+  ext <- function(p) ifelse(r <= p / 100, "Bot", ifelse(r > 1 - p / 100, "Top", "Mid"))
+  sch <- list(Q5 = qcut(5), Q10 = qcut(10), e5 = ext(5), e10 = ext(10), e20 = ext(20))
+  g <- scheme_horizon_gate(tt, ev, sch, H, thr, family = setNames(rep("score", 5), names(sch)))
+  cell <- do.call(paste, sch); Hs <- c(H, Inf)
+  tb <- vapply(tt, function(t) { b <- 0; for (h in H) { if (t > h) b <- b + 2 else if (t == h) { b <- b + 1; break } else break }; b }, 0)
+  atom <- paste(cell, tb, ev); ua <- sort(unique(atom)); A <- match(atom, ua); acnt <- tabulate(A, length(ua))
+  rows <- list(); add <- function(m) { v <- numeric(length(ua)); v[unique(A[m])] <- 1; rows[[length(rows) + 1]] <<- v }
+  add(rep(TRUE, N)); add(ev == 1)
+  for (s in names(sch)) for (gl in unique(sch[[s]])) { m <- sch[[s]] == gl; add(m)
+    for (h in Hs) if (g[scheme == s & horizon == h, pass]) { add(m & ev == 1 & tt <= h); if (is.finite(h)) add(m & tt >= h) } }
+  Q <- qr.Q(qr(t(do.call(rbind, rows)))); Q <- Q[, seq_len(qr(t(do.call(rbind, rows)))$rank), drop = FALSE]
+  inspan <- function(v) sum((v - Q %*% crossprod(Q, v))^2) < 1e-8
+  ucell <- sub(" [0-9]+ [01]$", "", ua); utb <- as.integer(sub("^.* ([0-9]+) [01]$", "\\1", ua)); uev <- as.integer(sub("^.* ", "", ua))
+  cells <- unique(cell[order(r)])
+  for (i in seq_along(cells)) for (j in i:length(cells)) for (b1 in 0:max(tb)) for (b2 in b1:max(tb)) for (st in c("ev", "ce", "all")) {
+    sel <- ucell %in% cells[i:j] & utb >= b1 & utb <= b2 & (st == "all" | (st == "ev" & uev == 1) | (st == "ce" & uev == 0))
+    cnt <- sum(acnt[sel]); if (cnt < 1 || cnt >= thr) next
+    if (inspan(as.numeric(sel))) return(FALSE)
+  }
+  TRUE
+}
+# Seeds 4, 8, 11, 25, 26, 40 leaked under a per-scheme horizon chain (Top20% = Q5 published at
+# different horizons by the two schemes); the family-wide chain must close them.
+ok("16.  scheme_horizon_gate: no derivable count 1..T-1 (random datasets, nested schemes)",
+   all(vapply(c(4, 8, 11, 25, 26, 40, 1, 2), leak_free, logical(1))))
+# 17. cross_horizon_keep: deciles 1+2 merged at t0 (59 events), split at t1 (50 / 10): the
+#     union gains 1 event in (t0, t1] -> t1 withheld; with 20 more events it is kept.
+mk17 <- function(extra2) { dec <- rep(1:10, each = 100); a <- c(50, 9, rep(60, 8)); b <- c(0, extra2, rep(20, 8))
+  tm <- rep(20, 1000); e <- rep(FALSE, 1000)
+  for (k in 1:10) { i <- which(dec == k); tm[i[1:a[k]]] <- 0.5; e[i[1:a[k]]] <- TRUE
+    if (b[k]) { tm[i[a[k] + 1:b[k]]] <- 1.5; e[i[a[k] + 1:b[k]]] <- TRUE } }
+  l0 <- merge_groups_for_disclosure(rep(100, 10), tabulate(dec[e & tm <= 1], 10), 10)
+  l1 <- merge_groups_for_disclosure(rep(100, 10), tabulate(dec[e & tm <= 2], 10), 10)
+  cross_horizon_keep(tm, e, list(l0[dec], l1[dec]), c(1, 2), 10) }
+ok("17.  cross_horizon_keep withholds a merged/split decile with 1 event in between",
+   identical(mk17(1), c(TRUE, FALSE)) && identical(mk17(20), c(TRUE, TRUE)))
+# 18. coarsen_attrition: a step removing 12 events but only 3 non-events is merged away.
+a18 <- coarsen_attrition(data.table(stage = c("a", "b", "c"), N_remaining = c(3000, 2985, 2900),
+                                    events_remaining = c(1212, 1200, 1150)), 10)
+ok("18.  coarsen_attrition merges a step that removes 1..T-1 non-events", identical(a18$stage, c("a", "c")))
+# 19. merge_groups_for_disclosure: a decile with 3 events is merged with its neighbour.
+ok("19.  merge_groups_for_disclosure merges a small decile",
+   identical(merge_groups_for_disclosure(c(100, 100, 100), c(3, 30, 40), 21), c(1L, 1L, 2L)))
+
+# 20. Two score families: quintiles of score A published at 1 y, of score B at 2 y; both sum to the
+#     cohort, so cohort events in (1,2] (here 5 < T) must be checked across families.
+local({
+  N <- 1000; i <- 0:(N - 1); A <- paste0("Q", (i %% 5) + 1); B <- paste0("Q", (i %/% 200) + 1)
+  tt <- rep(7, N); ev <- rep(0L, N)
+  s1 <- c(0:4, unlist(lapply(1:4, function(b) b * 200 + 0:14))); tt[s1 + 1] <- 0.5; ev[s1 + 1] <- 1L
+  tt[5 + 5 * (1:10) + 1] <- 0.5; tt[100:104 + 1] <- 2; ev[100:104 + 1] <- 1L
+  tt[300:399 + 1] <- 5; ev[300:399 + 1] <- 1L
+  g <- scheme_horizon_gate(tt, ev, list(A_Q5 = A, B_Q5 = B, .all = rep("All", N)), c(1, 2), 10,
+                           family = c(A_Q5 = "A", B_Q5 = "B", .all = ".all"))
+  pub <- g[pass == TRUE & is.finite(horizon)]
+  ok("20.  cohort interval checked across score families",
+     !(any(pub$horizon == 1) && any(pub$horizon == 2)))
+})
+
+# 21. excluded_set_ok: an excluded set of 300 with 17 events by t is withheld at T=21, passes at T=10.
+local({
+  tt <- c(rep(1, 17), rep(3, 283), rep(4, 2700)); ev <- c(rep(1L, 17), rep(0L, 2983))
+  ex <- c(rep(TRUE, 300), rep(FALSE, 2700))
+  ok("21.  excluded_set_ok gates the events of the excluded subset",
+     !excluded_set_ok(tt, ev, ex, 2, 21) && excluded_set_ok(tt, ev, ex, 2, 10) && excluded_set_ok(tt, ev, !ex & FALSE, 2, 21))
+})
+
+# 22. excluded_set_ok: U passes at t=2 (25 events by t) but has 5 events after t (and between 1 and 2).
+local({
+  tt <- c(rep(0.5, 25), rep(3, 5), rep(9, 270), rep(9, 2700)); ev <- c(rep(1L, 30), rep(0L, 2970))
+  ex <- c(rep(TRUE, 300), rep(FALSE, 2700))
+  t2 <- tt; t2[26:30] <- 1.5
+  ok("22.  excluded_set_ok checks events after t and between horizons",
+     !excluded_set_ok(tt, ev, ex, 2, 21) && excluded_set_ok(t2, ev, ex, 2, 21) &&
+     !excluded_set_ok(t2, ev, ex, 2, 21, other_t = c(1, 2, 5)))
+})
+
+# 23. km_risk_w / nb_w: frequency weights equal survfit() on the data with rows repeated (ties,
+#     censoring at event times, a subgroup, and weight 0 included).
+local({
+  set.seed(7); n <- 400
+  tt <- round(rexp(n, 0.1), 1); ev <- rbinom(n, 1, 0.6); pr <- runif(n); t <- 6
+  w <- tabulate(sample.int(n, n, replace = TRUE), n)
+  k <- km_sorted(tt, ev, t); ws <- w[k$o]; ps <- pr[k$o]
+  rep_i <- rep(seq_len(n), w)
+  km_ref <- function(i) { s <- survival::survfit(survival::Surv(tt[i], ev[i]) ~ 1)
+    j <- findInterval(t, s$time); 1 - if (j == 0) 1 else s$surv[j] }
+  hi <- rep_i[pr[rep_i] >= 0.3]; ph <- length(hi) / length(rep_i); r <- km_ref(hi)
+  ok("23.  weighted KM and net benefit match survfit on repeated rows",
+     abs(km_risk_w(k, ws) - km_ref(rep_i)) < 1e-12 &&
+     abs(nb_w(k, ws, ps, 0.3) - (r * ph - (1 - r) * ph * 0.3 / 0.7)) < 1e-12 &&
+     nb_w(k, ws, ps, 1.5) == 0)
+})
+
+# 24. usable_sets_conflict: curves whose usable sets differ by 5 people (T=21) are flagged; a
+#     difference of 0 or of 300 people with 30 events is not.
+local({
+  n <- 1000; tt <- rep(5, n); ev <- rep(0L, n); ev[1:200] <- 1L; tt[1:200] <- 1
+  m1 <- rep(TRUE, n); m2 <- m1; m2[996:1000] <- FALSE; m3 <- m1; m3[c(1:30, 701:970)] <- FALSE
+  ok("24.  usable_sets_conflict flags a 1..T-1 difference between curves",
+     identical(usable_sets_conflict(list(m1, m2, m1), c(2, 2, 5), tt, ev, 21), c(TRUE, TRUE, TRUE)) &&
+     identical(usable_sets_conflict(list(m1, m1, m3), c(2, 5, 5), tt, ev, 21), c(FALSE, FALSE, FALSE)))
+})
+
 cat(sprintf("\n=== %d passed, %d failed ===\n", pass, fail))
 if (fail > 0) quit(status = 1)

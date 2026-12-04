@@ -329,6 +329,364 @@ suppress_small_cells <- function(x, count_cols, threshold = 10L, estimate_cols =
   x[]
 }
 
+# TRUE where v is a count that may not be published (1..thr-1). 0 / NA / >= thr pass.
+is_small_count <- function(v, thr) { v <- suppressWarnings(as.numeric(v)); is.finite(v) & v > 0 & v < thr }
+
+# Disclosure: a table computed on a subset S of the cohort (people with a prediction, clinical
+# complete cases) sits next to cohort-level counts, so cohort minus subset reveals the excluded
+# set U; and a model's total events (stage 01) minus S's events by t give S's events after t.
+# Subset-level observed risks at t are published only if, for U: size, events by t, non-events
+# and number at risk at t, and for both U and S: events after t and events between t and every
+# other horizon published from the same subset (other_t), are each 0 or >= thr.
+excluded_set_ok <- function(time, status, excluded, t, thr, other_t = numeric(0)) {
+  u <- which(excluded); if (!length(u)) return(TRUE)
+  ev <- !is.na(status) & status != 0 & is.finite(time)
+  D <- function(idx, h) sum(ev[idx] & time[idx] <= h)
+  ot <- setdiff(other_t[is.finite(other_t)], t)
+  chk <- function(idx) {
+    Dt <- D(idx, t)
+    c(sum(ev[idx]) - Dt, vapply(ot, function(h) abs(D(idx, h) - Dt), numeric(1)))
+  }
+  tu <- time[u]; Du <- D(u, t)
+  !any(is_small_count(c(length(u), Du, length(u) - Du, sum(tu >= t, na.rm = TRUE), sum(tu > t, na.rm = TRUE),
+                        chk(u), chk(which(!excluded))), thr))
+}
+
+# Disclosure (adaptive merging; replaces Rule G/P for calibration groups): start from
+# the risk-ordered quantile groups and merge ADJACENT groups until every group has
+# n >= T, D(t) >= T and n - D(t) >= T, where D(t) = events with time <= t. Otherwise
+# obs_risk (1-KM) x n would recover a small group's event count. We require D(t) >= T
+# (not "0 or >= T"): a zero-event decile is policy-safe, but merging it keeps every
+# group's observed risk estimable (var > 0) and the calibration curve meaningful.
+# Rule: repeatedly take the failing group with the fewest events and merge it with
+# the neighbour that has fewer events (ties: fewer people). Because every published
+# group then passes, no group is ever dropped and nothing leaks via n_analysed.
+# Returns an integer vector mapping each original group (1..K) to a merged group
+# (1..G), or NULL if even a single all-in-one group fails (total events < T etc.).
+merge_groups_for_disclosure <- function(n, d, thr) {
+  K <- length(n); lab <- seq_len(K)                 # lab[k] = merged-group id of original group k
+  ok <- function(nn, dd) nn >= thr & dd >= thr & (nn - dd) >= thr
+  repeat {
+    gn <- as.numeric(tapply(n, lab, sum)); gd <- as.numeric(tapply(d, lab, sum)); G <- length(gn)
+    bad <- which(!ok(gn, gd))
+    if (!length(bad)) return(lab)
+    if (G == 1L) return(NULL)
+    f <- bad[order(gd[bad], gn[bad])][1]
+    nb <- c(if (f > 1L) f - 1L, if (f < G) f + 1L)
+    m <- nb[order(gd[nb], gn[nb])][1]
+    lab[lab == max(f, m)] <- min(f, m)
+    lab <- match(lab, sort(unique(lab)))           # renumber 1..G-1, order preserved
+  }
+}
+
+# Rule D for an attrition table: every published step must remove 0 or >= T people, events
+# and non-events (N - events). The first failing step is merged away by dropping a row (the later row of the
+# pair, or the earlier one when the pair ends at the final row, which is always kept), and
+# the check repeats. If only the first and final rows remain and still differ by 1..T-1,
+# the first row's counts are blanked.
+coarsen_attrition <- function(att, thr, cols = c("N_remaining", "events_remaining")) {
+  att <- copy(att); cols <- intersect(cols, names(att))
+  num <- function(cc, i) suppressWarnings(as.numeric(att[[cc]][i]))
+  step_bad <- function(i) {
+    d <- vapply(cols, function(cc) num(cc, i - 1) - num(cc, i), numeric(1))
+    if (length(cols) == 2L) d <- c(d, d[1] - d[2])          # non-events removed
+    any(is_small_count(d, thr))
+  }
+  repeat {
+    n <- nrow(att); if (n < 2L) break
+    bad <- Filter(step_bad, 2:n)
+    if (!length(bad)) break
+    i <- bad[1]
+    if (n == 2L) { att[1, (cols) := NA]; break }
+    att <- att[-(if (i < n) i else i - 1L)]
+  }
+  att[]
+}
+
+# ------------------------------------------------------------------------------
+# scheme_horizon_gate(): one disclosure decision per PRS grouping scheme x horizon,
+# computed identically by stages 02 and 06 (so cross-stage differences are covered).
+#
+#   time, status : follow-up and event indicator (one row per person)
+#   schemes      : named list of group-label vectors (NA = not in the scheme), all on the
+#                  same people. Pass every scheme that is published.
+#   horizons     : the REQUESTED horizon grid (a superset of what any stage publishes);
+#                  Inf is added and stands for whole-follow-up totals (N, events, rates).
+#   thr          : T (--min-cell-count)
+#   family       : named character vector scheme -> score family (schemes on the same score,
+#                  e.g. extreme_* and onset_Q5/Q10, whose groups are identical, nested or
+#                  unions of each other). Default: every scheme is its own family.
+#
+# A scheme is published at horizon h only if, for every group g of the scheme AND every
+# "band" B \ g where B is a group of another scheme strictly containing g:
+#   G  n >= T, cumulative events D(h) = 0 or >= T, n - D(h) >= T, at risk R(h) = 0 or >= T;
+#   I  for EVERY earlier horizon h' published by ANY scheme of the same family (and time 0):
+#      events, censorings and risk-set exits in (h', h] are each 0 or >= T. (Identical or
+#      union-equal groups occur in different schemes of a family, e.g. Top20% = quintile Q5,
+#      so a difference can pair a horizon of one scheme with a horizon of another.)
+# Failure of any group or band blanks the whole scheme at h (rule P). Horizons are decided in
+# increasing order. Totals (Inf) are then checked against all published horizons of the
+# family; if a scheme's totals fail only because of the intervals after the last horizons,
+# the family's latest horizon is withdrawn (for all its schemes) until they pass, as long as
+# that helps. Returns data.table(scheme, horizon, pass, reason, family).
+# ------------------------------------------------------------------------------
+scheme_horizon_gate <- function(time, status, schemes, horizons, thr, family = NULL) {
+  H <- sort(unique(c(horizons[is.finite(horizons) & horizons > 0], Inf))); K <- length(H)
+  if (is.null(family)) family <- setNames(names(schemes), names(schemes))
+  family <- family[names(schemes)]; family[is.na(family)] <- names(schemes)[is.na(family)]
+  ev <- as.integer(status) == 1L
+  grp <- list()
+  for (s in names(schemes)) {
+    v <- as.character(schemes[[s]])
+    for (l in sort(unique(v[!is.na(v)]))) grp[[length(grp) + 1L]] <- list(scheme = s, label = l, m = !is.na(v) & v == l)
+  }
+  counts <- function(m) {
+    n <- sum(m)
+    list(n = n, D = findInterval(H, sort(time[m & ev])), C = findInterval(H, sort(time[m & !ev])),
+         R = n - findInterval(H, sort(time[m]), left.open = TRUE))
+  }
+  units <- lapply(grp, function(g) c(list(scheme = g$scheme, what = paste0("group ", g$label)), counts(g$m)))
+  for (a in seq_along(grp)) for (b in seq_along(grp)) {        # bands B \ A, attached to A's scheme
+    if (grp[[a]]$scheme == grp[[b]]$scheme) next
+    A <- grp[[a]]$m; B <- grp[[b]]$m
+    if (any(A & !B)) next                                     # A not inside B
+    band <- B & !A; if (!any(band)) next                       # identical sets: covered by the family chain
+    units[[length(units) + 1L]] <- c(list(scheme = grp[[a]]$scheme,
+                                          what = paste0("band ", grp[[b]]$scheme, ":", grp[[b]]$label, " minus ", grp[[a]]$label)),
+                                     counts(band))
+  }
+  small <- function(x) is_small_count(x, thr)
+  # The groups of every scheme add up to the whole cohort, so each scheme also publishes the
+  # cohort's D(h), C(h), R(h). That cohort unit is checked against the GLOBAL chain (horizons
+  # published by any family) and against the cohort totals, which stage 01 always publishes.
+  cohort <- c(list(scheme = NA_character_, what = "cohort", global = TRUE), counts(rep(TRUE, length(time))))
+  # unit u at horizon index k against earlier published indices P (0 = time 0)
+  fail_at <- function(u, k, P) {
+    if (small(u$n) || u$n < thr) return("group_n")
+    if (small(u$D[k]) || small(u$n - u$D[k])) return("group_events")
+    if (small(u$R[k])) return("n_risk")
+    for (p in c(0L, P[P < k])) {
+      D0 <- if (p) u$D[p] else 0L; C0 <- if (p) u$C[p] else 0L; R0 <- if (p) u$R[p] else u$n
+      if (small(u$D[k] - D0) || small(u$C[k] - C0) || small(R0 - u$R[k])) return("interval_counts")
+    }
+    # the cohort's totals are always published: the interval after k must pass as well
+    if (isTRUE(u$global) && k < K && (small(u$D[K] - u$D[k]) || small(u$C[K] - u$C[k]) || small(u$R[k])))
+      return("interval_counts_to_end")
+    NA_character_
+  }
+  units_of <- split(units, vapply(units, `[[`, "", "scheme"))
+  has_groups <- names(schemes) %in% names(units_of)
+  scheme_fail <- function(s, k, Pf, Pg) {
+    for (u in units_of[[s]]) { r <- fail_at(u, k, Pf)
+      if (!is.na(r)) return(paste0(r, if (startsWith(u$what, "band")) "_nested_band" else "")) }
+    r <- fail_at(cohort, k, Pg); if (!is.na(r)) return(paste0(r, "_cohort"))
+    NA_character_
+  }
+  reason <- matrix(NA_character_, length(schemes), K, dimnames = list(names(schemes), NULL))
+  reason[!has_groups, ] <- "no_groups"
+  fams <- unique(family[has_groups]); Pf <- setNames(rep(list(integer(0)), length(fams)), fams); Pg <- integer(0)
+  for (k in seq_len(K - 1L)) {                                 # finite horizons in increasing order, all families
+    for (f in fams) {
+      ss <- names(family)[family == f & has_groups]
+      for (s in ss) reason[s, k] <- scheme_fail(s, k, Pf[[f]], Pg)
+      if (any(is.na(reason[ss, k]))) Pf[[f]] <- c(Pf[[f]], k)
+    }
+    if (any(is.na(reason[has_groups, k]))) Pg <- c(Pg, k)
+  }
+  # Totals (Inf). Withdrawing a published horizon can only remove information, so it is safe.
+  # Quantile schemes and the whole cohort may withdraw their family's latest horizon(s) to get
+  # their totals published; extreme-tail schemes only lose their own totals (their totals are
+  # far less useful than the main tables' horizons).
+  for (f in fams) {
+    ss <- names(family)[family == f & has_groups]
+    repeat {
+      for (s in ss) reason[s, K] <- scheme_fail(s, K, Pf[[f]], Pg)
+      fixable <- ss[!is.na(reason[ss, K]) & !grepl("^extreme_", ss) &
+                    is.na(vapply(ss, function(s) scheme_fail(s, K, integer(0), integer(0)), ""))]
+      if (!length(fixable) || !length(Pf[[f]])) break
+      last <- max(Pf[[f]]); Pf[[f]] <- setdiff(Pf[[f]], last)
+      for (s in ss) if (is.na(reason[s, last])) reason[s, last] <- "interval_counts_to_end"
+    }
+  }
+  data.table::rbindlist(lapply(names(schemes), function(s)
+    data.table::data.table(scheme = s, horizon = H, pass = is.na(reason[s, ]), reason = reason[s, ], family = family[[s]])))
+}
+
+# Look up gate decisions for (scheme, time) pairs; a time not on the gate's grid fails, and
+# without a gate everything fails (fail closed).
+gate_lookup <- function(gate, scheme, time) {
+  if (is.null(gate) || !nrow(gate)) return(rep(FALSE, length(time)))
+  key <- paste(gate$scheme, signif(gate$horizon, 10)); val <- gate$pass
+  hit <- match(paste(scheme, signif(time, 10)), key)
+  ok <- val[hit]; ok[is.na(ok)] <- FALSE; ok
+}
+
+# Earlier/later published horizons of a FAMILY (any of its schemes), for data-determined times.
+family_horizons <- function(gate, scheme) {
+  f <- gate$family[gate$scheme == as.character(scheme)[1]][1]
+  if (is.na(f)) f <- as.character(scheme)[1]
+  sort(unique(gate$horizon[gate$family == f & gate$pass %in% TRUE]))
+}
+
+# Group-wise interval check across horizons for groupings that change with the horizon
+# (calibration risk deciles merged differently per horizon; competing-risk CIFs by cause).
+#   time, is_event : follow-up and the event of interest (other exits count as censorings)
+#   members        : list (one per horizon, in increasing time order) of group ids per person,
+#                    NA = not in a published group
+#   times          : the horizons of `members`
+# Walking the horizons in order, horizon k is kept only if, against EVERY earlier kept horizon
+# p, each block of the coarsest common partition of the two groupings (people linked through
+# shared groups) has 0 or >= T events and 0 or >= T other exits in (t_p, t_k]: differences of
+# published group statistics across the two horizons can only resolve those blocks.
+cross_horizon_keep <- function(time, is_event, members, times, thr) {
+  keep <- logical(length(members)); kept <- integer(0)
+  # blocks of the coarsest common partition: union-find on the distinct (g0, g1) label pairs,
+  # then mapped back to people (fast at biobank scale).
+  blocks <- function(g0, g1) {
+    ok <- !is.na(g0) & !is.na(g1); if (!any(ok)) return(integer(0))
+    a <- paste0("a", g0[ok]); b <- paste0("b", g1[ok])
+    pr <- unique(data.table::data.table(a = a, b = b))
+    nodes <- unique(c(pr$a, pr$b)); par <- setNames(nodes, nodes)
+    find <- function(x) { while (par[[x]] != x) x <- par[[x]]; x }
+    for (i in seq_len(nrow(pr))) { ra <- find(pr$a[i]); rb <- find(pr$b[i]); if (ra != rb) par[[ra]] <- rb }
+    la <- unique(a); root <- vapply(la, find, "")
+    out <- rep(NA_integer_, length(g0)); out[ok] <- match(root[match(a, la)], unique(root)); out
+  }
+  for (k in seq_along(members)) {
+    ok <- TRUE
+    for (p in kept) {
+      bl <- blocks(members[[p]], members[[k]]); if (!length(bl)) next
+      win <- time > times[p] & time <= times[k]
+      for (b in unique(bl[!is.na(bl)])) {
+        inb <- !is.na(bl) & bl == b
+        if (is_small_count(sum(inb & win & is_event), thr) || is_small_count(sum(inb & win & !is_event), thr)) { ok <- FALSE; break }
+      }
+      if (!ok) break
+      # Groups that are NEARLY the same people at the two horizons (risk deciles of a stratified
+      # model re-rank slightly between horizons) are differenced as if they were the same: their
+      # events by t_k minus events by t_p, and the same for people without the event, must not
+      # be 1..T-1 either.
+      g0 <- members[[p]]; g1 <- members[[k]]
+      for (a in sort(unique(g0[!is.na(g0)]))) {
+        S0 <- !is.na(g0) & g0 == a
+        for (b in sort(unique(g1[S0 & !is.na(g1)]))) {
+          S1 <- !is.na(g1) & g1 == b; ov <- sum(S0 & S1)
+          if (ov < 0.9 * max(sum(S0), sum(S1))) next   # near-identical sets only
+          d_ev  <- sum(S1 & is_event & time <= times[k]) - sum(S0 & is_event & time <= times[p])
+          d_nev <- (sum(S1) - sum(S1 & is_event & time <= times[k])) - (sum(S0) - sum(S0 & is_event & time <= times[p]))
+          if (is_small_count(abs(d_ev), thr) || is_small_count(abs(d_nev), thr)) { ok <- FALSE; break }
+        }
+        if (!ok) break
+      }
+      if (!ok) break
+    }
+    keep[k] <- ok; if (ok) kept <- c(kept, k)
+  }
+  keep
+}
+
+# Build the scheme gate for a stage: `schemes` = names of the published grouping schemes
+# (columns PRS_<name> in DT); horizons = the requested grid recorded by stage 01 (so stages
+# 02 and 06 decide identically), falling back to the stage's own horizons.
+build_scheme_gate <- function(DT, scheme_names, metadata, fallback_horizons, thr,
+                              time_col = "TIME", status_col = "PHENO") {
+  scheme_names <- scheme_names[paste0("PRS_", scheme_names) %in% names(DT)]
+  grid <- suppressWarnings(as.numeric(metadata$time_support$time_points_requested))
+  if (!length(grid[is.finite(grid) & grid > 0]))      # older stage-01 output: the option it was run with
+    grid <- suppressWarnings(as.numeric(trimws(strsplit(as.character(metadata$options$time_points %||% ""), ",")[[1]])))
+  grid <- grid[is.finite(grid) & grid > 0]
+  if (!length(grid)) grid <- fallback_horizons
+  sch <- setNames(lapply(scheme_names, function(q) DT[[paste0("PRS_", q)]]), scheme_names)
+  # The whole cohort is a scheme of its own (cohort-level risks at consecutive horizons).
+  sch[[".all"]] <- rep("All", nrow(DT))
+  # Score families: extreme tails are cut on the primary (onset) score.
+  # (bare Q5/Q10 = older stage-01 output without per-role quantiles: also the primary score)
+  fam <- setNames(ifelse(grepl("^(extreme_[0-9.]+|Q[0-9]+)$", names(sch)), "onset", sub("_Q[0-9]+$", "", names(sch))), names(sch))
+  fam[[".all"]] <- ".all"
+  g <- scheme_horizon_gate(DT[[time_col]], DT[[status_col]], sch, grid, thr, family = fam)
+  g[, min_cell_count := thr][]
+}
+
+# The gate is decided once (stage 02 writes <prefix>scheme_horizon_gate.csv) and reused by
+# stages 03-06, so every stage publishes from the same decisions. The file is reused when it
+# covers every requested scheme (and the whole cohort) at the same threshold; if it exists but
+# does not, the stage stops (stage 02 must be rerun with the same settings); only when stage 02
+# never ran is the gate built here and written.
+load_or_build_gate <- function(file, DT, scheme_names, metadata, fallback_horizons, thr,
+                               time_col = "TIME", status_col = "PHENO") {
+  want <- c(scheme_names[paste0("PRS_", scheme_names) %in% names(DT)], ".all")
+  if (!is.null(file) && file.exists(file)) {
+    g <- tryCatch(data.table::fread(file), error = function(e) NULL)
+    if (!is.null(g) && all(c("scheme", "horizon", "pass", "family", "min_cell_count") %in% names(g)) &&
+        all(want %in% g$scheme) && isTRUE(all(g$min_cell_count == thr))) {
+      cat("  Disclosure gate: using", basename(file), "(decided by stage 02)\n")
+      return(g)
+    }
+    # Stage 02 decided (and published from) a different gate: rebuilding here would let the two
+    # stages publish from different decisions. Fail closed instead.
+    stop(basename(file), " was written by stage 02 for other PRS schemes or another --min-cell-count.\n",
+         "  Rerun stage 02 with the same --score-role / --role-quantiles / --min-cell-count as this stage ",
+         "(e.g. --run-02=1), then rerun this stage.")
+  }
+  g <- build_scheme_gate(DT, scheme_names, metadata, fallback_horizons, thr, time_col, status_col)
+  if (!is.null(file)) data.table::fwrite(g, file)
+  g
+}
+
+# Blank rows of a long table whose (scheme, time) is not published by the gate.
+# time = Inf means a whole-follow-up total. Adds/updates the disclosure flag columns.
+apply_scheme_gate <- function(dt, gate, scheme, time, blank_cols, reason = "horizon_gate") {
+  if (is.null(dt) || !nrow(dt)) return(dt)
+  dt <- data.table::as.data.table(dt)
+  if (length(scheme) == 1L) scheme <- rep(scheme, nrow(dt))
+  if (length(time) == 1L) time <- rep(time, nrow(dt))
+  ok <- gate_lookup(gate, scheme, as.numeric(time))
+  if (all(ok)) return(dt)
+  if (!"minimum_cell_count_pass" %in% names(dt)) dt[, minimum_cell_count_pass := TRUE]
+  if (!"suppression_reason" %in% names(dt)) dt[, suppression_reason := NA_character_]
+  bad <- which(!ok)
+  for (cc in intersect(blank_cols, names(dt))) data.table::set(dt, i = bad, j = cc, value = NA)
+  dt[bad, minimum_cell_count_pass := FALSE]
+  dt[bad, suppression_reason := data.table::fifelse(is.na(suppression_reason), reason, suppression_reason)]
+  dt[]
+}
+
+# Wide table (one column per horizon, e.g. stage-06 risk_table_<scheme>): blank horizon
+# columns the gate does not publish for this scheme.
+apply_scheme_gate_wide <- function(dt, gate, scheme) {
+  if (is.null(dt) || !nrow(dt)) return(dt)
+  dt <- data.table::as.data.table(dt)
+  hc <- names(dt)[is.finite(suppressWarnings(as.numeric(names(dt))))]
+  for (cc in hc) if (!gate_lookup(gate, scheme, as.numeric(cc))) dt[, (cc) := NA]
+  dt[]
+}
+
+# A data-determined time t of one group (percentile / median survival time, RAP time):
+# the group's events by t and non-events must be 0 or >= T (rule G at t), and events and
+# censorings between t and the neighbouring PUBLISHED horizons of the scheme must each be
+# 0 or >= T (otherwise S(h) - p, times the group N, recovers a small count).
+time_point_ok <- function(time, status, member, t, gate, scheme, thr) {
+  if (!is.finite(t)) return(TRUE)
+  if (is.null(gate)) return(FALSE)
+  P <- sort(unique(c(0, family_horizons(gate, scheme))))
+  hp <- max(P[P <= t]); hn <- P[P > t]; hn <- if (length(hn)) min(hn) else NA_real_
+  ev <- as.integer(status) == 1L
+  cnt_ok <- function(a, b) { w <- member & time > a & time <= b
+    !is_small_count(sum(w & ev), thr) && !is_small_count(sum(w & !ev), thr) }
+  d_t <- sum(member & ev & time <= t); n <- sum(member)            # rule G at the time itself
+  !is_small_count(d_t, thr) && !is_small_count(n - d_t, thr) &&
+    cnt_ok(hp, t) && (is.na(hn) || cnt_ok(t, hn))
+}
+
+# Whole-cohort decisions of the gate decided by stage 02 (rows scheme == ".all"): TRUE where a
+# cohort-level quantity at that horizon may be published. Without the file: FALSE (fail closed).
+cohort_gate_pass <- function(gate_file, times, thr = NULL) {
+  g <- if (!is.null(gate_file) && file.exists(gate_file)) tryCatch(data.table::fread(gate_file), error = function(e) NULL) else NULL
+  if (is.null(g) || !".all" %in% g$scheme || (!is.null(thr) && "min_cell_count" %in% names(g) && !isTRUE(all(g$min_cell_count == thr))))
+    return(rep(FALSE, length(times)))
+  gate_lookup(g, ".all", as.numeric(times))
+}
+
 ipcw_weights <- function(time, status, horizon) {
   time <- as.numeric(time); status <- as.numeric(status)
   n <- length(time)
@@ -370,3 +728,47 @@ ipcw_weights <- function(time, status, horizon) {
 #
 # so the helper is found next to the calling script regardless of working dir.
 # ------------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Net benefit with frequency weights (stage 06 paired net-benefit bootstrap).
+# km_sorted(time, status, t) sorts once and keeps the tie groups up to t; km_risk_w(k, w) is then
+# 1 - S(t) for frequency weights w in that sorted order (equal to survfit() on the data with
+# each row repeated w times); nb_w(k, w, pr, thr) is the KM-based (Vickers) net benefit of
+# treating pr >= thr. pr must be in the same sorted order (pr[k$o]).
+km_sorted <- function(time, status, t) {
+  # survfit() merges times equal up to floating-point noise (timefix / aeqSurv); do the same.
+  time <- as.numeric(survival::aeqSurv(survival::Surv(time, as.numeric(status != 0)))[, 1])
+  o <- order(time); time <- time[o]; ev <- as.numeric(status[o] != 0)
+  last <- which(c(diff(time) != 0, TRUE)); first <- c(1L, head(last, -1L) + 1L)
+  keep <- time[last] <= t
+  list(o = o, ev = ev, first = first[keep], last = last[keep])
+}
+km_risk_w <- function(k, w) {
+  if (!length(k$last) || sum(w) <= 0) return(0)
+  atrisk <- rev(cumsum(rev(w)))[k$first]
+  ce <- cumsum(w * k$ev)[k$last]
+  d <- ce - c(0, head(ce, -1L))
+  1 - prod(1 - ifelse(atrisk > 0, d / atrisk, 0))
+}
+nb_w <- function(k, w, pr, thr) {
+  wh <- w * (pr >= thr); ph <- sum(wh) / sum(w)
+  if (ph == 0) return(0)
+  r <- km_risk_w(k, wh); r * ph - (1 - r) * ph * thr / (1 - thr)
+}
+
+# usable_sets_conflict(masks, horizons, time, event, thr): masks[[i]] marks the people with a
+# prediction for curve i (evaluated at horizons[i]). TRUE for every curve whose usable set differs
+# from another curve's by 1..thr-1 people, or 1..thr-1 events / non-events by either horizon
+# (an exact proportion with that denominator would reveal the difference).
+usable_sets_conflict <- function(masks, horizons, time, event, thr) {
+  bad <- logical(length(masks))
+  ev <- !is.na(event) & event != 0
+  for (i in seq_along(masks)) for (j in seq_along(masks)) if (i < j) {
+    d <- xor(masks[[i]], masks[[j]]); nd <- sum(d)
+    if (nd == 0) next
+    e <- c(sum(d & ev & time <= horizons[i]), sum(d & ev & time <= horizons[j]))
+    v <- c(nd, e, nd - e)
+    if (any(is.finite(v) & v > 0 & v < thr)) bad[c(i, j)] <- TRUE
+  }
+  bad
+}

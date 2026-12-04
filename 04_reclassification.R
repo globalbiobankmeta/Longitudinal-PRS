@@ -103,6 +103,9 @@ option_list <- list(
               help="Bootstrap replicates [default: 500]"),
   make_option("--conf_level", type="numeric", default=0.95,
               help="Confidence level [default: 0.95]"),
+  make_option("--min_cell_count", type="integer", default=10,
+              help=paste("Disclosure threshold T: counts 1..T-1 are not published; estimates whose",
+                         "underlying counts are 1..T-1 are blanked [default: 10]")),
   
   # Output / plotting
   make_option("--outdir", type="character", default="output",
@@ -187,7 +190,10 @@ resolve_model <- function(name, what) {
   if (name %in% available_models) return(results$models[[name]])
   # tolerate manuscript ids (M0-M7) and case-insensitive names
   if (!is.null(model_map) && name %in% model_map$model_id) {
-    nm <- model_map[model_id == name, model][1]
+    # core ladder first: with clinical covariates the Clinical_* model carries the same id
+    mm_hit <- as.data.table(model_map)[model_id == name]
+    if ("ladder" %in% names(mm_hit)) mm_hit <- mm_hit[order(ladder != "core")]
+    nm <- mm_hit$model[1]
     if (!is.na(nm) && nm %in% available_models) return(results$models[[nm]])
     if (identical(nm, "Base") && "base" %in% available_models) return(results$models$base)
   }
@@ -240,6 +246,9 @@ calculate_predicted_risk <- function(fit, newdata, time_point) {
 # from ipcw_weights(); individuals censored before the horizon carry weight 0 and
 # are excluded. With no censoring before the horizon all weights are equal and
 # these reduce exactly to the classical uncensored formulas.
+# TRUE where v is a count that may not be published (1..thr-1). 0 / NA / >= thr pass.
+is_small_count <- function(v, thr) { v <- suppressWarnings(as.numeric(v)); is.finite(v) & v > 0 & v < thr }
+
 .wmean <- function(x, w) { ok <- is.finite(x) & is.finite(w); if (!any(ok) || sum(w[ok]) == 0) NA_real_ else sum(x[ok]*w[ok])/sum(w[ok]) }
 
 # boot_time / boot_status / boot_horizon: when supplied, each bootstrap replicate
@@ -535,6 +544,58 @@ for (tp_idx in seq_along(time_points)) {
                           weighted_events = sum(w_h[D_h == 1]),
                           weighted_nonevents = sum(w_h[D_h == 0 & keep]))
 
+  # ---- Disclosure Rule G/D (stage 04) -------------------------------------------
+  # Counts behind the published estimates: raw (unweighted) AND the rounded IPCW-
+  # weighted versions that are written to the CSVs. Any count 1..T-1 blanks the
+  # estimates that depend on it (rows kept; minimum_cell_count_pass/suppression_reason).
+  T_cc <- opt$min_cell_count
+  n_ev_raw <- sum(D_k == 1); n_nev_raw <- sum(D_k == 0)
+  base_small <- any(is_small_count(c(n_ev_raw, n_nev_raw,
+                                     round(ipcw_meta$weighted_events), round(ipcw_meta$weighted_nonevents),
+                                     ipcw_meta$n_contributing), T_cc))
+  up_k <- pn_k > pb_k; dn_k <- pn_k < pb_k
+  cont_small <- base_small || any(is_small_count(c(
+    sum(up_k & D_k == 1), sum(dn_k & D_k == 1), sum(up_k & D_k == 0), sum(dn_k & D_k == 0),
+    round(sum(w_k[up_k & D_k == 1])), round(sum(w_k[dn_k & D_k == 1])),
+    round(sum(w_k[up_k & D_k == 0])), round(sum(w_k[dn_k & D_k == 0]))), T_cc))
+  # Rule D: n_contributing + n_dropped + n_nonfinite = N (published elsewhere), so a
+  # small n_dropped / n_nonfinite also blanks n_contributing.
+  if (is_small_count(ipcw_meta$n_dropped_censored_before_horizon, T_cc) || is_small_count(n_nonfinite, T_cc))
+    ipcw_meta[, n_contributing := NA_integer_]
+  if (is_small_count(ipcw_meta$n_dropped_censored_before_horizon, T_cc))
+    ipcw_meta[, n_dropped_censored_before_horizon := NA_integer_]
+  # events + non-events ~= n_contributing (exactly when G(t) = 1), so blank the pair together.
+  if (any(is_small_count(c(n_ev_raw, n_nev_raw, round(ipcw_meta$weighted_events),
+                           round(ipcw_meta$weighted_nonevents)), T_cc)))
+    ipcw_meta[, `:=`(weighted_events = NA_real_, weighted_nonevents = NA_real_)]
+  # Rule I (cohort): weighted_nonevents x G_at_horizon is the cohort at-risk count R(h) and
+  # n_contributing - R(h) its events D(h); publish these only at horizons where stage 02's gate
+  # lets the whole cohort be published (otherwise D(h) differenced against the totals or
+  # another horizon can be 1..T-1).
+  gate_ok <- cohort_gate_pass(file.path(opt$outdir, paste0(opt$prefix, "_scheme_horizon_gate.csv")), time_point, T_cc)
+  if (!gate_ok)
+    ipcw_meta[, `:=`(n_contributing = NA_integer_, n_dropped_censored_before_horizon = NA_integer_,
+                     G_at_horizon = NA_real_, weighted_events = NA_real_, weighted_nonevents = NA_real_)]
+  # When the compared models do not predict for everyone (clinical models: people missing a
+  # clinical covariate), the analysed sample is the cohort minus that set U: its counts against the
+  # cohort totals would give U's events and censorings. Publish the sample counts only when the
+  # analysed sample is the whole cohort.
+  if (n_nonfinite > 0)
+    ipcw_meta[, `:=`(n_contributing = NA_integer_, weighted_events = NA_real_, weighted_nonevents = NA_real_)]
+  # The estimates themselves are on that sample too (up + down events ~ its events by t): withheld
+  # unless U passes the excluded-set gate (size, events, non-events, at-risk; events after t and
+  # between published horizons), and the up/down mover counts are never published for a subset.
+  u_ok <- n_nonfinite == 0 ||
+    excluded_set_ok(DT$TIME, DT$PHENO, !(is.finite(pred_base) & is.finite(pred_new)), time_point, T_cc,
+                    other_t = time_points)
+  # blank every estimate column of a one-row result table (keeps identifiers / ipcw meta)
+  .blank_est <- function(dt, keep_cols, reason) {
+    est <- setdiff(names(dt), keep_cols)
+    for (cc in est) set(dt, j = cc, value = as(NA, class(dt[[cc]])[1]))
+    dt[, `:=`(minimum_cell_count_pass = FALSE, suppression_reason = reason)]
+    dt
+  }
+
   # IDI
   cat("INTEGRATED DISCRIMINATION IMPROVEMENT (IDI, IPCW at horizon)\n")
   cat("----------------------------------------------------------------------\n")
@@ -548,6 +609,14 @@ for (tp_idx in seq_along(time_points)) {
   if (opt$bootstrap) cat(sprintf(" (95%% CI: %.5f - %.5f, p=%s)", IDI_result$IDI_lower, IDI_result$IDI_upper, format.pval(IDI_result$IDI_p, digits=3)))
   cat("\n  Relative IDI:", sprintf("%.3f%%", 100*IDI_result$rel_IDI), "\n\n")
   IDI_result[, time_point := time_point]
+  # Disclosure Rule G: IDI is a contrast of event / non-event means -> blank if either class is 1..T-1.
+  # Disclosure (rule I): where the whole cohort is withheld, IS/IP (mean predicted risks among
+  # events / non-events) with stage 05's mean predicted risk give the events by t back, and the
+  # NRI parts are ratios of counts: no estimate is published at such a horizon.
+  if (!gate_ok) IDI_result <- .blank_est(IDI_result, "time_point", "horizon_gate")
+  else if (!u_ok) IDI_result <- .blank_est(IDI_result, "time_point", "excluded_set")
+  else if (base_small) IDI_result <- .blank_est(IDI_result, "time_point", "group_events")
+  else IDI_result[, `:=`(minimum_cell_count_pass = TRUE, suppression_reason = NA_character_)]
   IDI_result <- cbind(IDI_result, ipcw_meta[, !"time_point"])
   all_IDI_results[[tp_idx]] <- IDI_result
 
@@ -565,6 +634,17 @@ for (tp_idx in seq_along(time_points)) {
   cat("  NRI (events):", sprintf("%.4f", NRI_cont_result$NRI_events), "\n")
   cat("  NRI (non-events):", sprintf("%.4f", NRI_cont_result$NRI_nonevents), "\n\n")
   NRI_cont_result[, time_point := time_point]
+  # Disclosure Rule G: up/down events/non-events are published counts -> blank all if any is 1..T-1.
+  if (!gate_ok) NRI_cont_result <- .blank_est(NRI_cont_result, "time_point", "horizon_gate")
+  else if (!u_ok) NRI_cont_result <- .blank_est(NRI_cont_result, "time_point", "excluded_set")
+  else if (cont_small) NRI_cont_result <- .blank_est(NRI_cont_result, "time_point",
+                                                if (base_small) "group_events" else "reclass_cell")
+  else NRI_cont_result[, `:=`(minimum_cell_count_pass = TRUE, suppression_reason = NA_character_)]
+  # Every non-event carries weight 1/G(h), so the ratio of the weighted mover counts recovers G(h)
+  # and R(h) exactly: published only where the cohort gate passes (and on the whole cohort).
+  if (n_nonfinite > 0 || !gate_ok)
+    for (cc in intersect(c("up_events", "down_events", "up_nonevents", "down_nonevents"), names(NRI_cont_result)))
+      set(NRI_cont_result, j = cc, value = NA_real_)
   NRI_cont_result <- cbind(NRI_cont_result, ipcw_meta[, !"time_point"])
   all_NRI_cont_results[[tp_idx]] <- NRI_cont_result
 
@@ -581,11 +661,27 @@ for (tp_idx in seq_along(time_points)) {
   reclass_events_dt[, `:=`(event_status="Event", time_point=time_point)]
   reclass_nonevents_dt <- as.data.table(NRI_cat_result$reclass_table_nonevents); setnames(reclass_nonevents_dt, c("Reference_Category","New_Category","Count"))
   reclass_nonevents_dt[, `:=`(event_status="No Event", time_point=time_point)]
-  all_NRI_cat_results[[tp_idx]] <- data.table(time_point=time_point,
-                                              thresholds=paste(risk_thresholds, collapse=","),
-                                              NRI=NRI_cat_result$NRI,
-                                              NRI_events=NRI_cat_result$NRI_events,
-                                              NRI_nonevents=NRI_cat_result$NRI_nonevents)
+  # Disclosure Rule G (conservative): blank the categorical NRI if events/non-events or
+  # any up/down mover count across categories (raw or rounded weighted) is 1..T-1.
+  Te <- NRI_cat_result$reclass_table_events; Tn <- NRI_cat_result$reclass_table_nonevents
+  cb_k <- cut(pb_k, c(-Inf, risk_thresholds, Inf), labels=FALSE)
+  cn_k <- cut(pn_k, c(-Inf, risk_thresholds, Inf), labels=FALSE)
+  cat_small <- base_small || any(is_small_count(c(
+    sum(cn_k > cb_k & D_k == 1), sum(cn_k < cb_k & D_k == 1),
+    sum(cn_k > cb_k & D_k == 0), sum(cn_k < cb_k & D_k == 0),
+    round(sum(Te[upper.tri(Te)])), round(sum(Te[lower.tri(Te)])),
+    round(sum(Tn[upper.tri(Tn)])), round(sum(Tn[lower.tri(Tn)]))), T_cc))
+  nri_cat_row <- data.table(time_point=time_point,
+                            thresholds=paste(risk_thresholds, collapse=","),
+                            NRI=NRI_cat_result$NRI,
+                            NRI_events=NRI_cat_result$NRI_events,
+                            NRI_nonevents=NRI_cat_result$NRI_nonevents)
+  if (!gate_ok) nri_cat_row <- .blank_est(nri_cat_row, c("time_point","thresholds"), "horizon_gate")
+  else if (!u_ok) nri_cat_row <- .blank_est(nri_cat_row, c("time_point","thresholds"), "excluded_set")
+  else if (cat_small) nri_cat_row <- .blank_est(nri_cat_row, c("time_point","thresholds"),
+                                           if (base_small) "group_events" else "reclass_cell")
+  else nri_cat_row[, `:=`(minimum_cell_count_pass = TRUE, suppression_reason = NA_character_)]
+  all_NRI_cat_results[[tp_idx]] <- nri_cat_row
   all_reclass_tables[[tp_idx]] <- rbind(reclass_events_dt, reclass_nonevents_dt)
   
   # Risk movement
@@ -628,7 +724,9 @@ for (tp_idx in seq_along(time_points)) {
       labs(x="", y="Change in Predicted Risk", title="Risk Change by Event Status") +
       theme_bw() + theme(legend.position="none")
     combined_plot <- ggpubr::ggarrange(p1, p2, p3, ncol=2, nrow=2, layout_matrix=rbind(c(1,1), c(2,3)))
-    plot_file_tp <- file.path(opt$outdir, paste0(prefix, "reclassification_plot_", sprintf("%.1f", time_point), "yr.pdf"))
+    # Disclosure Rule F: p1 is an individual-level scatter (one point per person), so the
+    # file is named *risk_movement_scatter* -- a pattern the driver keeps PRIVATE.
+    plot_file_tp <- file.path(opt$outdir, paste0(prefix, "risk_movement_scatter_", sprintf("%.1f", time_point), "yr.pdf"))
     plot_formats_parsed <- trimws(strsplit(opt$plot_formats, ",")[[1]])
     save_plot_cairo(combined_plot, plot_file_tp, width=opt$plot_width, height=opt$plot_height, formats=plot_formats_parsed)
     cat("✓ Saved:", basename(plot_file_tp), "\n\n")
@@ -673,7 +771,7 @@ risk_movement_combined <- rbindlist(all_risk_movements)
 fwrite(risk_movement_combined, file.path(opt$outdir, paste0(prefix, "risk_movement.csv")));     cat("✓ Saved risk movement data\n")
 
 if (opt$make_plots && length(time_points) == 1 && length(all_plots)) {
-  plot_file <- file.path(opt$outdir, paste0(prefix, "reclassification_plot.pdf"))
+  plot_file <- file.path(opt$outdir, paste0(prefix, "risk_movement_scatter.pdf"))   # private (Rule F)
   plot_formats_parsed <- trimws(strsplit(opt$plot_formats, ",")[[1]])
   save_plot_cairo(all_plots[[1]], plot_file, width=opt$plot_width, height=opt$plot_height, formats=plot_formats_parsed)
   cat("✓ Saved:", basename(plot_file), "\n")
@@ -698,7 +796,7 @@ for (tp in time_points) {
 cat("Outputs saved to:", opt$outdir, "\n")
 cat("  - idi_results.csv, nri_continuous.csv, nri_categorical.csv\n")
 cat("  - reclassification_table.csv, risk_movement.csv\n")
-if (opt$make_plots) cat("  - reclassification_plot_*.pdf\n")
+if (opt$make_plots) cat("  - risk_movement_scatter_*.pdf (individual-level; private, not published)\n")
 cat("\n==============================================================================\n")
 cat("End time:", format(Sys.time(), "%Y-%m-%d %H:%M:%S"), "\n")
 cat("==============================================================================\n")

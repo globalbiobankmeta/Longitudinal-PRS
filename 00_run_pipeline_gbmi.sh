@@ -8,12 +8,14 @@
 #      - Onset      = left side of separator  (e.g. PARKINSON)
 #      - Progression = the full compound trait (e.g. PARKINSONtoDEMENTIA)
 #      - Outcome    = right side of separator (e.g. DEMENTIA)
-#   2. Resolves sscore and phenotype files from the standard GBMI directory tree
+#   2. Takes the three PRS files and the phenotype file given explicitly on the command line
 #   3. Runs 01_fit_models.R in multi-PRS mode — auto-builds all 8 models:
 #        Base, Onset, Progression, Outcome,
 #        Onset_Progression, Outcome_Progression, Onset_Outcome,
 #        Onset_Progression_Outcome
 #   4. Chains scripts 02-06 on the output RDS files
+#   Optionally (--progression-adj-prs-file) a collider-bias-adjusted progression PRS
+#   adds four models with it in place of the progression PRS: M3a, M4a, M5a, M7a.
 #
 # Supported trait name formats:
 #   ONSET_to_OUTCOME   e.g. T1D_to_CAD, T2D_to_CAD
@@ -29,7 +31,7 @@ TRAIT="${TRAIT:-}"              # required; e.g. T1D_to_CAD
 OUT_DIR="${OUT_DIR:-}"          # required; each run gets its own output directory
 SCRIPT_DIR="${SCRIPT_DIR:-$(dirname "$(realpath "$0")")}"
 
-PIPELINE_VERSION="1.0.1-rc3"
+PIPELINE_VERSION="1.0.1-rc5"
 COHORT="${COHORT:-MGBB}"
 ANCESTRY="${ANCESTRY:-EUR}"
 PRS_METHOD="${PRS_METHOD:-PRScs}"                # goes into the output prefix (P+T vs PRS-CS)
@@ -70,16 +72,29 @@ CALC_RMST="${CALC_RMST:-1}"                      # restricted mean progression-f
 CALC_UNO="${CALC_UNO:-0}"                        # Uno's C in stage 01 (off; pooled Uno skipped in prospective)
 RMST_N_BOOT="${RMST_N_BOOT:-200}"                # bootstrap reps for RMST CIs/p (0 = no CIs)
 CLINICAL_COVARIATES="${CLINICAL_COVARIATES:-}"   # enables the Clinical M0-M7 ladder in stage 01
-ENABLE_CLINICAL_UTILITY="${ENABLE_CLINICAL_UTILITY:-0}"  # stage 06 net benefit / PAF / NNS / lifetime risk
+ENABLE_CLINICAL_UTILITY="${ENABLE_CLINICAL_UTILITY:-1}"  # stage 06 decision curves / net benefit / PAF / NNS / max observed risk
+DECISION_CURVES_ALL_TIMES="${DECISION_CURVES_ALL_TIMES:-1}"  # stage 06: decision curves at every supported horizon (0 = longest only)
+UTILITY_MODELS="${UTILITY_MODELS:-}"             # stage 06: models with a decision curve (besides --risk-model);
+                                                 # default M0,M2,M5 (+M5a with the adjusted progression PRS)
+NB_PAIRS="${NB_PAIRS:-}"                         # stage 06: paired net-benefit differences A:B;
+                                                 # default M5:M2,M2:M0 (+M5a:M2 with the adjusted progression PRS)
+UTILITY_MODELS_GIVEN=0; [[ -n "$UTILITY_MODELS" ]] && UTILITY_MODELS_GIVEN=1   # an explicit '' on the command line = none
+NB_PAIRS_GIVEN=0; [[ -n "$NB_PAIRS" ]] && NB_PAIRS_GIVEN=1
+NB_THRESHOLDS="${NB_THRESHOLDS:-0.05,0.10,0.15,0.20,0.30}"  # stage 06: thresholds of delta_net_benefit.csv
+NB_PRIORITY_TIMES="${NB_PRIORITY_TIMES:-10,5}"   # stage 06: horizons whose key thresholds win cross-horizon conflicts
+NB_BOOTSTRAP="${NB_BOOTSTRAP:-200}"              # stage 06: resamples for the SE of each net-benefit difference
+HIGH_RISK_THRESHOLD="${HIGH_RISK_THRESHOLD:-0.20}"  # stage 06: threshold for clinical_utility_metrics (sens/spec/PPV/NPV)
+PUBLISH_FIGURES_EXPLICIT=$([[ -n "${PUBLISH_FIGURES:-}" ]] && echo 1 || echo 0)
+PUBLISH_FIGURES="${PUBLISH_FIGURES:-1}"          # 0 = keep all .png/.pdf figures private (strict disclosure sites)
 BOOTSTRAP_RISK_DIFFERENCES="${BOOTSTRAP_RISK_DIFFERENCES:-0}"  # stage 06 resampling CIs (slow; off by default)
-MIN_CELL_COUNT="${MIN_CELL_COUNT:-10}"           # stage 06 disclosure: suppress groups below this at-risk
+MIN_CELL_COUNT="${MIN_CELL_COUNT:-10}"           # disclosure: smallest publishable non-zero count (1..MIN_CELL_COUNT-1 suppressed; "no 1-20" => 21)
 RECLASS_PAIR="${RECLASS_PAIR:-M5:M2}"            # stage 04 comparison:reference (manuscript primary)
 RISK_MODEL="${RISK_MODEL:-M5}"                   # stage 06 model for predicted risk / decision curves
 SCORE_ROLE="${SCORE_ROLE:-all}"                  # which PRS drives 02/06 displays
 ROLE_QUANTILES="${ROLE_QUANTILES:-Q5,Q10}"       # quantile schemes per role
 INCIDENT_LAG_DAYS="${INCIDENT_LAG_DAYS:-0}"
 PROSPECTIVE_T1="${PROSPECTIVE_T1:-both}"   # prospective: include both T1 states, or incident T1 only
-LAG_DAYS="${LAG_DAYS:-0,30,90,365}"              # Layer 3 sweep; lag 0 = primary
+LAG_DAYS="${LAG_DAYS:-0,30,90,365}"              # Layer 1 washout sensitivity sweep; lag 0 = primary
 MIN_EVENTS_TOTAL="${MIN_EVENTS_TOTAL:-50}"
 
 TIME_POINTS="${TIME_POINTS:-1,2,5,10,15,20,25,30,35}"
@@ -93,6 +108,11 @@ PRS_SCORE_COL="${PRS_SCORE_COL:-SCORE1_SUM}"
 
 # The manuscript analysis always requires the full three-PRS set.
 PROGRESSION_PRS_FILE_OVERRIDE=""
+# Optional 4th score: collider-bias-adjusted progression PRS (adds models M3a/M4a/M5a/M7a).
+PROGRESSION_ADJ_PRS_FILE_OVERRIDE=""
+# Skip a stage whose outputs already exist from a completed run with identical inputs,
+# scripts and settings (see "Skip existing outputs" below). 0 = always run every stage.
+SKIP_EXISTING="${SKIP_EXISTING:-1}"
 
 # Optional explicit model spec — if set, overrides auto-combination
 # Format: "Name=Label1+Label2;Name2=Label3"
@@ -130,6 +150,15 @@ Required:
   (All three PRS are mandatory. The four input files are needed only for a fitting
    run; a downstream-only rerun with --run-01=0 works from existing RDS outputs.)
 
+Optional collider-bias-adjusted progression PRS:
+  --progression-adj-prs-file=FILE  Adjusted progression (T1->T2) PRS .sscore. Adds the four
+                            progression models refitted with it in place of the progression
+                            PRS: M3a (alone), M4a (+onset), M5a (+outcome), M7a (+both), their
+                            LRTs (M4a vs M1, M5a vs M2, M7a vs M6, ...) and AUC/Brier contrasts,
+                            KM / cumulative-incidence displays by its quantiles, and the clinical-
+                            utility outputs for M5a (decision curve; net-benefit difference M5a-M2).
+                            M0-M7 are unchanged provided everyone with the three PRSs also has this one.
+
 Trait name parts (optional; parsed from TRAIT for the run summary):
   --onset-name=STR          Onset sub-trait   (left of separator, e.g. PARKINSON)
   --outcome-name=STR        Outcome sub-trait (right of separator, e.g. DEMENTIA)
@@ -144,7 +173,9 @@ Columns:
   --sex-col=NAME            (default: sex)
   --covariates=CSV          Plain covariates; do NOT include age (default: sex,PC1..PC10,birthyear)
   --cov-file=FILE           Covariate file if separate from --pheno-file (default: the phenotype file)
-  --min-cell-count=INT      Disclosure: suppress subgroup counts/risks below this at-risk (default: 10)
+  --min-cell-count=INT      Disclosure: smallest non-zero count that may be published or derived (default: 10).
+                            Counts 1..INT-1 are suppressed, together with every statistic from a group with
+                            fewer than INT people or 1..INT-1 events. For a "no count of 1 to 20" rule use 21.
   --bootstrap-risk-differences  Stage 06: enable the (slow) risk-difference bootstrap CIs (off by default)
   --prs-method=STR          PRS method, embedded in the output prefix (default: PRScs)
   --run-tests=0|1           Run helper unit tests in preflight (default: 1)
@@ -163,21 +194,39 @@ Time scale (supply exactly ONE, explicitly — there is no implicit default):
   --clinical-covariates=CSV Extra clinical covariates; enables the Clinical M0-M7 ladder
 
 Downstream model / display selection:
-  --reclass-pair=A:B        Stage 04 comparison:reference (default: M5:M2, the primary test)
+  --reclass-pair=A:B        Stage 04 comparison:reference (default: M5:M2, one of the two co-primary tests)
   --risk-model=ID           Stage 06 model for predicted risk / decision curves (default: M5)
   --score-role=STR          Which PRS drives 02/06 displays: all (default) | onset | outcome |
-                            progression (comma-separated subset allowed)
+                            progression | progression_adj (comma-separated subset allowed)
   --role-quantiles=CSV      Quantile schemes per role (default: Q5,Q10; 'all' for every scheme)
   --prs-signs=CSV           Prespecified per-PRS direction multipliers, +1/-1, comma-separated in
-                            ONSET,PROGRESSION,OUTCOME order. -1 flips that score, +1 keeps it. For a
+                            ONSET,PROGRESSION,OUTCOME[,PROGRESSION_ADJ] order. -1 flips that score,
+                            +1 keeps it. With an adjusted progression PRS and only three signs, the
+                            adjusted score takes the progression sign. For a
                             score with a known reversed allele/sign convention: re-run with this to
                             harmonise direction — it flips the HR AND the Top/Bottom quantiles
                             together (LRT/c-index/AUC/calibration unchanged). Examples:
                             --prs-signs=-1,-1,-1 flips all three; --prs-signs=1,-1,1 flips only
                             progression. (Outcome-based auto-flip is not offered — it is
                             target-outcome leakage; stage 01 flags a negatively-oriented score.)
-  --enable-clinical-utility Emit net benefit / PAF / NNS / lifetime risk from stage 06.
-                            These are APPARENT (same-sample) estimates; off by default.
+  --enable-clinical-utility=0|1  Stage 06 clinical-utility outputs: decision curves (net_benefit),
+                            paired net-benefit differences (delta_net_benefit), operating
+                            characteristics, PAF, NNS, max observed risk (default 1). These are
+                            APPARENT (same-sample) estimates. --no-clinical-utility = 0.
+  --decision-curves-all-times=0|1  Decision curves at every supported horizon in --time-points
+                            (default 1); 0 = the longest horizon only.
+  --utility-models=CSV      Models with a decision curve, besides --risk-model (default M0,M2,M5;
+                            M0,M2,M5,M5a with --progression-adj-prs-file and no --models-spec).
+  --nb-pairs=CSV            Paired net-benefit differences A:B, NB(A) - NB(B) (default M5:M2,M2:M0;
+                            M5:M2,M2:M0,M5a:M2 with --progression-adj-prs-file and no --models-spec;
+                            '' = none).
+  --nb-thresholds=CSV       Risk thresholds of the paired differences (default 0.05,0.10,0.15,0.20,0.30).
+  --nb-bootstrap=B          Bootstrap resamples for their standard errors (default 200; 0 = none).
+  --nb-priority-times=CSV   Horizons whose key thresholds are kept first when nested decision-curve
+                            groups of two horizons conflict (default 10,5).
+  --high-risk-threshold=P   Risk threshold for clinical_utility_metrics.csv (default 0.20).
+  --publish-figures=0|1     Copy figures to final/ (default 1). The driver draws only two whole-cohort figures
+                            (stage 03 AUC(t) and prediction error); no group curves. 0 withholds them too.
   --no-rmst                 Skip restricted mean progression-free time in stage 02
   --calculate-uno           Also compute Uno's C in stage 01 (off by default; the pooled
                             Uno's C is skipped with a warning in prospective/stratified mode)
@@ -193,14 +242,16 @@ Analysis layers:
                             indexing prevalent people at recruitment and separating the two with
                             strata(T1_STATUS) + a T1-duration term. "incident" restricts to T1 that
                             occurs after recruitment: one clean time-since-T1 clock, smaller sample.
-  --lag-days=CSV            Layer 3 washout sweep; 0 = primary (default: 0,30,90,365)
+  --lag-days=CSV            Layer 1 washout sensitivity sweep; 0 = primary (default: 0,30,90,365).
+                            A lag refit that fails (e.g. too few events) is reported and skipped.
   --min-events-total=INT    Hard floor on total T2 events (default: 50)
 
 Models:
   --models-spec=STR         Explicit model combinations (overrides auto-build). MUST still include
                             all seven M1-M7 PRS models — 01 stops if any core model is absent.
                             Format: "Name=Label1+Label2;Name2=Label3"
-                            Valid labels: Onset, Progression, Outcome
+                            Valid labels: Onset, Progression, Outcome (+ ProgressionAdj with
+                            --progression-adj-prs-file)
 
 Analysis:
   --time-points=CSV         (default: 1,2,5,10,15,20,25,30,35)
@@ -212,27 +263,39 @@ Analysis:
 Stage toggles (1=run, 0=skip):
   --run-01=0|1  --run-02=0|1  --run-03=0|1
   --run-04=0|1  --run-05=0|1  --run-06=0|1
+  --skip-existing=0|1       Skip a stage whose outputs already exist from an earlier completed run of
+                            this --out-dir with identical input files, scripts and settings (default 1).
+                            Any change (e.g. adding --progression-adj-prs-file) reruns every stage.
+                            Set 0 to force a full rerun. Only fitting runs skip: --run-01=0 always runs
+                            the stages it is given (and invalidates their earlier markers).
 
   -h, --help                Show this help and exit.
 
-Examples:
-  # Primary (Layer 1), age-derived time scale, all 8 models M0-M7 + lag sweep
-  ./00_run_pipeline_gbmi.sh --trait=T1D_to_CAD --out-dir=/results/T1D_to_CAD \
+Examples (use the GBMI trajectory_id, e.g. T1DtoCAD, as --trait so the shared designs find the run):
+  IN="--onset-prs-file=/prs/T1D.sscore --progression-prs-file=/prs/T1DtoCAD.sscore \
+      --outcome-prs-file=/prs/CAD.sscore --pheno-file=/pheno/EUR_pheno_T1DtoCAD.txt"
+
+  # Primary (Layer 1), age-derived time scale, models M0-M7 + lag sweep
+  ./00_run_pipeline_gbmi.sh --trait=T1DtoCAD --out-dir=/results/T1DtoCAD/EUR/PRScs/gwas_aligned $IN \
     --age-t1-col=diagAge --age-exit-col=ageExit
 
   # Prospective validation (Layer 2) — a time scale must still be given explicitly
-  ./00_run_pipeline_gbmi.sh --trait=T1D_to_CAD --out-dir=/results/T1D_to_CAD/prospective \
+  ./00_run_pipeline_gbmi.sh --trait=T1DtoCAD --out-dir=/results/T1DtoCAD/EUR/PRScs/prospective $IN \
     --age-t1-col=diagAge --age-exit-col=ageExit \
     --analysis-mode=prospective --recruit-file=/data/recruit.txt --lag-days=0
 
-  # Override the score column (if not SCORE1_SUM)
-  ./00_run_pipeline_gbmi.sh --trait=T2D_to_CAD --out-dir=/results --prs-score-col=T2D_to_CAD
+  # Add the collider-bias-adjusted progression PRS (models M3a-M7a); same command + one file
+  ./00_run_pipeline_gbmi.sh --trait=T1DtoCAD --out-dir=/results/T1DtoCAD/EUR/PRScs/gwas_aligned $IN \
+    --age-t1-col=diagAge --age-exit-col=ageExit --progression-adj-prs-file=/prs/T1DtoCAD_adj.sscore
+
+  # Strict disclosure site ("no count of 1 to 20")
+  ... --min-cell-count=21 --publish-figures=0
 
   # Skip model fitting, re-run downstream only
-  ./00_run_pipeline_gbmi.sh --trait=T1D_to_CAD --out-dir=/results --run-01=0
+  ./00_run_pipeline_gbmi.sh --trait=T1DtoCAD --out-dir=/results/T1DtoCAD/EUR/PRScs/gwas_aligned --run-01=0
 
 Environment variable equivalents:
-  TRAIT=T1D_to_CAD OUT_DIR=/results ./00_run_pipeline_gbmi.sh
+  TRAIT=T1DtoCAD OUT_DIR=/results ./00_run_pipeline_gbmi.sh
 USAGE
 }
 
@@ -264,6 +327,8 @@ while (( $# )); do
     --onset-prs-file)          shift; ONSET_PRS_FILE_OVERRIDE="$1" ;;
     --progression-prs-file=*)  PROGRESSION_PRS_FILE_OVERRIDE="${1#*=}" ;;
     --progression-prs-file)    shift; PROGRESSION_PRS_FILE_OVERRIDE="$1" ;;
+    --progression-adj-prs-file=*) PROGRESSION_ADJ_PRS_FILE_OVERRIDE="${1#*=}" ;;
+    --progression-adj-prs-file)   shift; PROGRESSION_ADJ_PRS_FILE_OVERRIDE="$1" ;;
     --outcome-prs-file=*)      OUTCOME_PRS_FILE_OVERRIDE="${1#*=}" ;;
     --outcome-prs-file)        shift; OUTCOME_PRS_FILE_OVERRIDE="$1" ;;
     --pheno-file=*)            PHENO_FILE_OVERRIDE="${1#*=}" ;;
@@ -301,6 +366,17 @@ while (( $# )); do
     --clinical-covariates=*) CLINICAL_COVARIATES="${1#*=}" ;;
     --clinical-covariates)   shift; CLINICAL_COVARIATES="$1" ;;
     --enable-clinical-utility) ENABLE_CLINICAL_UTILITY=1 ;;
+    --enable-clinical-utility=*) ENABLE_CLINICAL_UTILITY="${1#*=}" ;;
+    --no-clinical-utility) ENABLE_CLINICAL_UTILITY=0 ;;
+    --decision-curves-all-times) DECISION_CURVES_ALL_TIMES=1 ;;
+    --decision-curves-all-times=*) DECISION_CURVES_ALL_TIMES="${1#*=}" ;;
+    --utility-models=*) UTILITY_MODELS="${1#*=}"; UTILITY_MODELS_GIVEN=1 ;;
+    --nb-pairs=*) NB_PAIRS="${1#*=}"; NB_PAIRS_GIVEN=1 ;;
+    --nb-thresholds=*) NB_THRESHOLDS="${1#*=}" ;;
+    --nb-bootstrap=*) NB_BOOTSTRAP="${1#*=}" ;;
+    --nb-priority-times=*) NB_PRIORITY_TIMES="${1#*=}" ;;
+    --high-risk-threshold=*) HIGH_RISK_THRESHOLD="${1#*=}" ;;
+    --publish-figures=*) PUBLISH_FIGURES="${1#*=}"; PUBLISH_FIGURES_EXPLICIT=1 ;;
     --bootstrap-risk-differences) BOOTSTRAP_RISK_DIFFERENCES=1 ;;
     --min-cell-count=*)  MIN_CELL_COUNT="${1#*=}" ;;
     --prs-method=*)      PRS_METHOD="${1#*=}" ;;
@@ -361,6 +437,7 @@ while (( $# )); do
     --run-05)    shift; RUN_05="$1" ;;
     --run-06=*)  RUN_06="${1#*=}" ;;
     --run-06)    shift; RUN_06="$1" ;;
+    --skip-existing=*) SKIP_EXISTING="${1#*=}" ;;
 
     --*) echo "Unknown option: $1" >&2; usage; exit 2 ;;
     *)   echo "Unexpected argument: $1" >&2; usage; exit 2 ;;
@@ -383,6 +460,8 @@ opt()  { local name="$1" value="${2:-}"; [[ -n "$value" ]] && printf -- "%s %q "
 # Two naming conventions are in use and both must be searched: 01 writes
 # <prefix>fit_models.log and 03 writes <prefix>discrimination_metrics.log, while
 # 02/04/05/06 all write <prefix>log.txt.
+# RUN_STAGE_NONFATAL=1: report the failure and return its exit code instead of stopping the run
+# (used for the lag-sensitivity refits, which may legitimately fail for lack of events).
 run_stage() {
   local label="$1" script="$2"; shift 2
   # Capture the stage's REAL exit code. `if Rscript ...; then return 0; fi` would
@@ -394,7 +473,8 @@ run_stage() {
   echo "" >&2
   echo "ERROR: stage ${label} exited ${rc}. Its R error is in the stage log, not on this console." >&2
   local newest="" f
-  for f in "${WORK_DIR}"/*fit_models.log "${WORK_DIR}"/*discrimination_metrics.log "${WORK_DIR}"/*log.txt; do
+  for f in "${WORK_DIR}"/*fit_models.log "${WORK_DIR}"/*discrimination_metrics.log "${WORK_DIR}"/*log.txt \
+           "${WORK_DIR}"/lag_sensitivity/*fit_models.log; do
     [[ -f "$f" ]] || continue
     [[ -z "$newest" || "$f" -nt "$newest" ]] && newest="$f"
   done
@@ -405,6 +485,7 @@ run_stage() {
   else
     echo "  (no stage log found under $WORK_DIR — the stage may have failed before opening one)" >&2
   fi
+  [[ "${RUN_STAGE_NONFATAL:-0}" == "1" ]] && return "$rc"
   die "stage ${label} failed."
 }
 
@@ -442,7 +523,14 @@ fi
 ONSET_PRS_PATH="$ONSET_PRS_FILE_OVERRIDE"
 PROGRESSION_PRS_PATH="$PROGRESSION_PRS_FILE_OVERRIDE"
 OUTCOME_PRS_PATH="$OUTCOME_PRS_FILE_OVERRIDE"
+PROGRESSION_ADJ_PRS_PATH="$PROGRESSION_ADJ_PRS_FILE_OVERRIDE"
 PHENO_PATH="$PHENO_FILE_OVERRIDE"
+# Absolute paths: stage 01 records them (model_metadata.rds), and the shared designs (§6.3) read each
+# member's PRS files from there, possibly from another working directory.
+_abs() { if [[ -n "$1" && "$1" != /* ]]; then printf '%s/%s' "$PWD" "${1#./}"; else printf '%s' "$1"; fi; }
+ONSET_PRS_PATH="$(_abs "$ONSET_PRS_PATH")"; PROGRESSION_PRS_PATH="$(_abs "$PROGRESSION_PRS_PATH")"
+OUTCOME_PRS_PATH="$(_abs "$OUTCOME_PRS_PATH")"; PROGRESSION_ADJ_PRS_PATH="$(_abs "$PROGRESSION_ADJ_PRS_PATH")"
+PHENO_PATH="$(_abs "$PHENO_PATH")"; COV_FILE="$(_abs "$COV_FILE")"
 # Covariates default to the phenotype file, but may live in a separate file.
 if [[ -n "$COV_FILE" ]]; then
   [[ -f "$COV_FILE" ]] || die "--cov-file not found: $COV_FILE"
@@ -469,7 +557,15 @@ if [[ "$RUN_01" == "1" ]]; then
 
 [[ -f "$PHENO_PATH" ]] || die "Phenotype file not provided or not found: '$PHENO_PATH'
   Pass it explicitly with --pheno-file=FILE"
+
+if [[ -n "$PROGRESSION_ADJ_PRS_PATH" ]]; then
+  [[ -f "$PROGRESSION_ADJ_PRS_PATH" ]] || die "--progression-adj-prs-file was given but does not exist: '$PROGRESSION_ADJ_PRS_PATH'"
 fi
+fi
+# Read from the fitted models when stage 01 is not run, so a downstream-only rerun of an
+# adjusted-score run keeps the adjusted contrasts (set after FM_MAIN is known, below).
+HAS_PROG_ADJ=0
+[[ "$RUN_01" == "1" && -n "$PROGRESSION_ADJ_PRS_PATH" ]] && HAS_PROG_ADJ=1
 
 # R scripts
 S01="${SCRIPT_DIR}/01_fit_models.R"
@@ -552,6 +648,34 @@ if (( ${#_id_defaults[@]} )); then
   echo "  --cohort / --ancestry explicitly so results are not mislabelled." >&2
 fi
 
+# A Layer 2 run with an incident lag or restricted to incident T1 is a SENSITIVITY run of the
+# primary Layer 2 run: the same people, minus a subset. Differences between the two runs' published
+# tables (N, events, risks at a horizon) are counts of that subset, which can be 1..T-1 and are
+# not gated within either run.
+RUN_TYPE="primary"
+if [[ "$ANALYSIS_MODE" == "prospective" ]] && { [[ "$PROSPECTIVE_T1" == "incident" ]] || awk -v x="${INCIDENT_LAG_DAYS:-0}" 'BEGIN{exit !(x+0>0)}'; }; then
+  RUN_TYPE="sensitivity"
+fi
+
+# Normalise numeric settings that end up in file names, exactly as stage 01 prints them
+# (paste0 of a number): "30.0" or "030" would otherwise name files differently in 01 and here.
+INCIDENT_LAG_DAYS="$(awk -v x="${INCIDENT_LAG_DAYS:-0}" 'BEGIN{ if (x+0 == int(x+0)) printf "%d", x+0; else print x+0 }')"
+[[ -n "${LAG_DAYS// /}" ]] || LAG_DAYS=0
+
+# Options that only make sense with the adjusted progression PRS (fail now, not after stage 01).
+if [[ "$RUN_01" == "1" && -z "$PROGRESSION_ADJ_PRS_FILE_OVERRIDE" ]]; then
+  [[ -z "$PRS_SIGNS" || "$(awk -F, '{print NF}' <<< "$PRS_SIGNS")" == "3" ]] \
+    || die "--prs-signs has $(awk -F, '{print NF}' <<< "$PRS_SIGNS") values; a 4th value is only for --progression-adj-prs-file."
+  for _v in "$RECLASS_PAIR" "$RISK_MODEL" "${CONTRAST_PAIRS:-}" "$UTILITY_MODELS" "$NB_PAIRS"; do
+    [[ "$_v" =~ M[0-9]a ]] && die "'$_v' refers to an adjusted-score model (M3a-M7a), which needs --progression-adj-prs-file."
+  done
+  [[ ",$SCORE_ROLE," == *",progression_adj,"* ]] && die "--score-role=progression_adj needs --progression-adj-prs-file."
+fi
+case "$ANALYSIS_MODE" in gwas_aligned|prospective) ;; *) die "--analysis-mode must be gwas_aligned or prospective (got '$ANALYSIS_MODE')." ;; esac
+[[ "$ENABLE_CLINICAL_UTILITY" == "0" || "$ENABLE_CLINICAL_UTILITY" == "1" ]] || die "--enable-clinical-utility must be 0 or 1 (got '$ENABLE_CLINICAL_UTILITY')."
+[[ "$DECISION_CURVES_ALL_TIMES" == "0" || "$DECISION_CURVES_ALL_TIMES" == "1" ]] || die "--decision-curves-all-times must be 0 or 1 (got '$DECISION_CURVES_ALL_TIMES')."
+[[ "$NB_BOOTSTRAP" =~ ^[0-9]+$ ]] || die "--nb-bootstrap must be a whole number (got '$NB_BOOTSTRAP')."
+
 BASE_STEM="${COHORT}_${ANCESTRY}_${PRS_METHOD}_${TRAIT}"
 PREFIX="$BASE_STEM"
 # 01 appends the analysis mode to its auto-prefix for non-default modes; mirror
@@ -614,6 +738,7 @@ if [[ "$RUN_01" == "1" ]]; then
   CKSUM_LINES+="prs_onset=$(_sha "$ONSET_PRS_PATH")"$'\n'
   CKSUM_LINES+="prs_progression=$(_sha "$PROGRESSION_PRS_PATH")"$'\n'
   CKSUM_LINES+="prs_outcome=$(_sha "$OUTCOME_PRS_PATH")"$'\n'
+  [[ -n "$PROGRESSION_ADJ_PRS_PATH" ]] && CKSUM_LINES+="prs_progression_adj=$(_sha "$PROGRESSION_ADJ_PRS_PATH")"$'\n'
   CKSUM_LINES+="phenotype=$(_sha "$PHENO_PATH")"$'\n'
   [[ -n "$COV_FILE" ]] && CKSUM_LINES+="covariate_file=$(_sha "$COV_FILE")"$'\n'
   [[ -n "$RECRUIT_FILE" ]] && CKSUM_LINES+="recruit_file=$(_sha "$RECRUIT_FILE")"$'\n'
@@ -719,6 +844,12 @@ if [[ "$RUN_TESTS" == "1" ]]; then
 fi
 # Record the test outcome in the manifest (written by the preflight above, before
 # the tests could run).
+# A downstream-only rerun keeps the original run's figure policy unless --publish-figures is given:
+# a strict site's stage-06-only rerun must not start publishing figures because the flag was left out.
+if [[ "$RUN_01" != "1" && "$PUBLISH_FIGURES_EXPLICIT" != "1" && -f "${WORK_DIR}/${PREFIX}_run_configuration.csv" ]]; then
+  _pf="$(awk -F, '$1=="publish_figures"{print $2}' "${WORK_DIR}/${PREFIX}_run_configuration.csv")"
+  [[ "$_pf" == "0" || "$_pf" == "1" ]] && PUBLISH_FIGURES="$_pf"
+fi
 if [[ -f "$MANIFEST_FILE" ]]; then
   printf 'unit_tests_requested,%s,,OK\nunit_tests_passed,%s,,%s\n' \
     "$UNIT_TESTS_REQUESTED" "$UNIT_TESTS_PASSED" \
@@ -735,6 +866,31 @@ fi
 
 FM_MAIN="${WORK_DIR}/${PREFIX}_01_fit_models_fitted_models.rds"
 DT_MAIN="${WORK_DIR}/${PREFIX}_01_fit_models_data_processed.rds"
+MD_MAIN="${WORK_DIR}/${PREFIX}_01_fit_models_model_metadata.rds"
+if [[ "$RUN_01" != "1" && -f "$MD_MAIN" ]]; then
+  [[ "$(Rscript -e 'cat(isTRUE(readRDS(commandArgs(TRUE)[1])$has_progression_adj))' "$MD_MAIN" 2>/dev/null)" == "TRUE" ]] && HAS_PROG_ADJ=1
+fi
+# Clinical-utility models: the adjusted progression PRS adds its decision curve (M5a) and its paired
+# net-benefit difference with the outcome-PRS model (M5a:M2), unless the user chose the models.
+if [[ "$HAS_PROG_ADJ" == "1" && -z "$MODELS_SPEC" ]]; then
+  [[ "$UTILITY_MODELS_GIVEN" == "1" ]] || UTILITY_MODELS="M0,M2,M5,M5a"
+  [[ "$NB_PAIRS_GIVEN" == "1" ]] || NB_PAIRS="M5:M2,M2:M0,M5a:M2"
+else
+  [[ "$UTILITY_MODELS_GIVEN" == "1" ]] || UTILITY_MODELS="M0,M2,M5"
+  [[ "$NB_PAIRS_GIVEN" == "1" ]] || NB_PAIRS="M5:M2,M2:M0"
+fi
+if [[ "$RUN_01" != "1" && -f "$MANIFEST_FILE" ]]; then
+  # The original run_configuration.csv describes the fit; record what THIS rerun used.
+  { echo "rerun_stages,\"02=${RUN_02} 03=${RUN_03} 04=${RUN_04} 05=${RUN_05} 06=${RUN_06}\",,OK"
+    echo "rerun_min_cell_count,${MIN_CELL_COUNT},,OK"; echo "rerun_publish_figures,${PUBLISH_FIGURES},,OK"
+    echo "rerun_risk_model,${RISK_MODEL},,OK"; echo "rerun_reclass_pair,${RECLASS_PAIR},,OK"
+    echo "rerun_enable_clinical_utility,${ENABLE_CLINICAL_UTILITY},,OK"; echo "rerun_decision_curves_all_times,${DECISION_CURVES_ALL_TIMES},,OK"
+    echo "rerun_high_risk_threshold,${HIGH_RISK_THRESHOLD},,OK"; echo "rerun_bootstrap_risk_differences,${BOOTSTRAP_RISK_DIFFERENCES},,OK"
+    echo "rerun_utility_models,\"${UTILITY_MODELS}\",,OK"; echo "rerun_nb_pairs,\"${NB_PAIRS}\",,OK"
+    echo "rerun_nb_thresholds,\"${NB_THRESHOLDS}\",,OK"; echo "rerun_nb_bootstrap,${NB_BOOTSTRAP},,OK"
+    echo "rerun_nb_priority_times,\"${NB_PRIORITY_TIMES}\",,OK"
+    echo "rerun_time_points,\"${TIME_POINTS}\",,OK"; echo "rerun_score_role,${SCORE_ROLE},,OK"; } >> "$MANIFEST_FILE"
+fi
 
 # Stages 03/04 gate time-point inclusion (hence the smallest counts they publish)
 # on --min_events, which the driver previously left at each stage's own default of
@@ -773,8 +929,9 @@ if [[ "$RUN_01" == "1" ]]; then
   ONSET_COL=$(detect_score_col "$ONSET_PRS_PATH" "$PRS_SCORE_COL")
   OUTCOME_COL=$(detect_score_col "$OUTCOME_PRS_PATH" "$PRS_SCORE_COL")
   PROGRESSION_COL=$(detect_score_col "$PROGRESSION_PRS_PATH" "$PRS_SCORE_COL")
+  [[ "$HAS_PROG_ADJ" == "1" ]] && PROGRESSION_ADJ_COL=$(detect_score_col "$PROGRESSION_ADJ_PRS_PATH" "$PRS_SCORE_COL")
 else
-  ONSET_COL="(unused: --run-01=0)"; OUTCOME_COL="$ONSET_COL"; PROGRESSION_COL="$ONSET_COL"
+  ONSET_COL="(unused: --run-01=0)"; OUTCOME_COL="$ONSET_COL"; PROGRESSION_COL="$ONSET_COL"; PROGRESSION_ADJ_COL="$ONSET_COL"
 fi
 
 # ============================== Print configuration ==============================
@@ -789,6 +946,7 @@ echo   ""
 printf "  %-26s %s\n"  "Onset sscore:"      "$ONSET_PRS_PATH  [$ONSET_COL]"
 printf "  %-26s %s\n"  "Progression sscore:" "$PROGRESSION_PRS_PATH  [$PROGRESSION_COL]"
 printf "  %-26s %s\n"  "Outcome sscore:"    "$OUTCOME_PRS_PATH  [$OUTCOME_COL]"
+[[ "$HAS_PROG_ADJ" == "1" && "$RUN_01" == "1" ]] && printf "  %-26s %s\n" "Adj. progression sscore:" "$PROGRESSION_ADJ_PRS_PATH  [$PROGRESSION_ADJ_COL]"
 printf "  %-26s %s\n"  "Phenotype file:"    "$PHENO_PATH"
 [[ "$ANALYSIS_MODE" == "prospective" ]] && printf "  %-26s %s\n" "Recruitment file:" "$RECRUIT_FILE"
 printf "  %-26s %s\n"  "Output dir:"        "$OUT_DIR"
@@ -806,16 +964,31 @@ if [[ -n "$MODELS_SPEC" ]]; then
   printf "  %-26s %s\n" "Models spec:"      "$MODELS_SPEC"
 else
   printf "  %-26s %s\n" "Models (M0-M7):"   "Base, Onset, Outcome, Progression, Onset_Progression, Outcome_Progression, Onset_Outcome, Onset_Progression_Outcome"
+  [[ "$HAS_PROG_ADJ" == "1" ]] && printf "  %-26s %s\n" "Adjusted (M3a-M7a):" "ProgressionAdj, Onset_ProgressionAdj, Outcome_ProgressionAdj, Onset_ProgressionAdj_Outcome"
 fi
 echo ""
 
 # ---- Shared argument groups reused by the main run and the lag sweep ----------
+if [[ "$HAS_PROG_ADJ" == "1" ]]; then
+MULTI_PRS_ARGS=(
+  --prs_labels   "Onset,Progression,Outcome,ProgressionAdj"
+  --prs_types    "onset,progression,outcome,progression_adj"
+  --prs_col_list "${ONSET_COL},${PROGRESSION_COL},${OUTCOME_COL},${PROGRESSION_ADJ_COL}"
+  --prs_files    "${PROGRESSION_PRS_PATH},${OUTCOME_PRS_PATH},${PROGRESSION_ADJ_PRS_PATH}"
+)
+# Three signs given: the adjusted score shares the progression score's sign convention.
+if [[ -n "$PRS_SIGNS" && "$(awk -F, '{print NF}' <<< "$PRS_SIGNS")" == "3" ]]; then
+  PRS_SIGNS="${PRS_SIGNS},$(cut -d, -f2 <<< "$PRS_SIGNS")"
+  echo "  Note: --prs-signs has three values; the adjusted progression PRS takes the progression sign ($PRS_SIGNS)."
+fi
+else
 MULTI_PRS_ARGS=(
   --prs_labels   "Onset,Progression,Outcome"
   --prs_types    "onset,progression,outcome"
   --prs_col_list "${ONSET_COL},${PROGRESSION_COL},${OUTCOME_COL}"
   --prs_files    "${PROGRESSION_PRS_PATH},${OUTCOME_PRS_PATH}"
 )
+fi
 [[ -n "$MODELS_SPEC" ]] && MULTI_PRS_ARGS+=(--models "$MODELS_SPEC")
 # PRS direction: prespecified per-PRS signs only (onset,progression,outcome; -1 flips).
 # Outcome-based auto-flip is NOT exposed here — it is target-outcome leakage and 01 forbids
@@ -837,7 +1010,10 @@ RECLASS_REF="${RECLASS_PAIR##*:}"
 [[ -n "$RECLASS_COMP" && -n "$RECLASS_REF" && "$RECLASS_COMP" != "$RECLASS_REF" ]] \
   || die "--reclass-pair must be COMPARISON:REFERENCE with two different models (got '$RECLASS_PAIR')"
 # Key paired contrasts reported by stage 03.
-CONTRAST_PAIRS="${CONTRAST_PAIRS:-M4:M1,M5:M2,M7:M6}"
+# With the adjusted progression PRS, its three key contrasts are added to the default.
+# (Not with --models-spec: the user's own model set may not contain the adjusted models.)
+if [[ "$HAS_PROG_ADJ" == "1" && -z "$MODELS_SPEC" ]]; then CONTRAST_PAIRS="${CONTRAST_PAIRS:-M4:M1,M5:M2,M7:M6,M4a:M1,M5a:M2,M7a:M6}"
+else CONTRAST_PAIRS="${CONTRAST_PAIRS:-M4:M1,M5:M2,M7:M6}"; fi
 
 MODE_ARGS=(--analysis_mode "$ANALYSIS_MODE" --min_events_total "$MIN_EVENTS_TOTAL"
            --min_cell_count "$MIN_CELL_COUNT")
@@ -874,7 +1050,8 @@ if [[ "$RUN_01" == "1" ]]; then
   echo "target_ancestry,${ANCESTRY}"
   echo "age_t1_col,${AGE_T1_COL}"
   echo "age_exit_col,${AGE_EXIT_COL}"
-  echo "time_exit_col,${TIME_EXIT}"
+  echo "time_exit_col,$([[ -n "$AGE_EXIT_COL" ]] && echo "" || echo "${TIME_EXIT}")"
+  echo "time_scale,$([[ -n "$AGE_EXIT_COL" ]] && echo "${AGE_EXIT_COL} - ${AGE_T1_COL}" || echo "${TIME_EXIT} (precomputed)")"
   echo "status_col,${STATUS_COL}"
   echo "covariates,\"${COVARIATES}\""
   echo "clinical_covariates,\"${CLINICAL_COVARIATES}\""
@@ -885,6 +1062,8 @@ if [[ "$RUN_01" == "1" ]]; then
   echo "contrast_pairs,\"${CONTRAST_PAIRS}\""
   echo "score_roles,\"${SCORE_ROLE}\""
   echo "prs_signs,\"${PRS_SIGNS}\""
+  echo "run_type,${RUN_TYPE}"
+  echo "progression_adj_prs_provided,$([[ "$HAS_PROG_ADJ" == "1" ]] && echo yes || echo no)"
   echo "calculate_rmst,${CALC_RMST}"
   echo "calculate_uno,${CALC_UNO}"
   echo "stages,\"01=${RUN_01} 02=${RUN_02} 03=${RUN_03} 04=${RUN_04} 05=${RUN_05} 06=${RUN_06}\""
@@ -906,13 +1085,116 @@ if [[ "$RUN_01" == "1" ]]; then
   echo "rmst_n_boot,${RMST_N_BOOT}"
   echo "bootstrap_risk_differences,${BOOTSTRAP_RISK_DIFFERENCES}"
   echo "enable_clinical_utility,${ENABLE_CLINICAL_UTILITY}"
+  echo "decision_curves_all_times,${DECISION_CURVES_ALL_TIMES}"
+  echo "high_risk_threshold,${HIGH_RISK_THRESHOLD}"
+  echo "utility_models,\"${UTILITY_MODELS}\""
+  echo "nb_pairs,\"${NB_PAIRS}\""
+  echo "nb_thresholds,\"${NB_THRESHOLDS}\""
+  echo "nb_bootstrap,${NB_BOOTSTRAP}"
+  echo "nb_priority_times,\"${NB_PRIORITY_TIMES}\""
+  echo "publish_figures,${PUBLISH_FIGURES}"
 } > "$RUNCFG"
 info "Wrote run configuration: $(basename "$RUNCFG")"
 fi   # end RUN_01==1 run_configuration guard
 
-# ============================== Stage 01 (main, lag 0) ==============================
+# ============================== Skip existing outputs ==============================
+# A stage is skipped when this --out-dir already holds its outputs from an earlier run that
+# completed that stage with the SAME fingerprint, and every output file that run recorded
+# for the stage is still there. Fingerprints (sha256):
+#   stage 01 / lag refits : input files, the driver, 01_fit_models.R, prs_risk_utils.R, R and
+#                           key package versions, the settings that reach stage 01, and its
+#                           exact arguments;
+#   stage 02-06           : the stage-01 fingerprint + that stage's script + all settings.
+# Documentation, test scripts and publish-only settings (--publish-figures) are not part of
+# any fingerprint. Any relevant change (e.g. adding --progression-adj-prs-file) reruns the
+# affected stages; refitting stage 01 clears every later marker of this run. A stage that
+# runs first removes its own marker, so a crash or a downstream-only rerun (RUN_01=0, which
+# never skips) cannot leave a stale one. The fingerprints are computed for every fitting run
+# (RUN_01=1), so --skip-existing=0 still refreshes the markers.
+STAGE_DONE_DIR="${WORK_DIR}/.stage_done"
+FP_01=""; CFG_ALL=""; SKIPPED_STAGES=()
+_sha_stdin() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then sha256sum | awk '{print $1}'
+  else echo ""; fi
+}
 if [[ "$RUN_01" == "1" ]]; then
-  info "01 — fitting multi-PRS Cox models (M0-M7)"
+  rm -f "${WORK_DIR}/${PREFIX}_downstream_rerun_manifest.csv"   # describes an earlier --run-01=0 rerun
+  PKG_VERS="$(Rscript -e 'cat(R.version.string, vapply(c("survival","riskRegression","data.table","prodlim","survminer","rms","pec","timeROC","survAUC"), function(p) tryCatch(as.character(packageVersion(p)), error=function(e) "NA"), ""))' 2>/dev/null || echo unknown)"
+  CK_IN="$(grep -E '^(prs_|phenotype|covariate_file|recruit_file|pop_file)' <<< "$CKSUM_LINES" || true)"
+  CFG_01="$(grep -v -E '^(stages|publish_figures|risk_model|reclass_pair|risk_thresholds|high_risk_threshold|enable_clinical_utility|decision_curves_all_times|utility_models|nb_pairs|nb_thresholds|nb_bootstrap|nb_priority_times|bootstrap_risk_differences|rmst_n_boot|calculate_rmst|role_quantiles|score_roles|contrast_pairs),' "$RUNCFG" || true)"
+  CFG_ALL="$(grep -v -E '^(stages|publish_figures),' "$RUNCFG" || true)"
+  FP_01="$( { printf '%s\n' "$CK_IN" "$PKG_VERS" "$CFG_01"; _sha "${BASH_SOURCE[0]}"; _sha "$S01"; _sha "$SUTIL"
+              printf '%s\n' "${MULTI_PRS_ARGS[@]}" "${AGE_TIME_ARGS[@]}" "${MODE_ARGS[@]}" \
+                "$PHENO_PATH" "$COV_PATH" "$ONSET_PRS_PATH" "$PROGRESSION_PRS_PATH" "$OUTCOME_PRS_PATH" \
+                "$PROGRESSION_ADJ_PRS_PATH" "$TIME_SUMMARY_COLS"; } | _sha_stdin )"
+fi
+stage_fp() {   # fingerprint of stage key $1 (01, 02..06, 01_lag<N>)
+  [[ -n "$FP_01" ]] || { echo ""; return 0; }
+  local scr=""
+  case "$1" in 01|01_lag*) echo "$FP_01"; return 0 ;; 02) scr="$S02" ;; 03) scr="$S03" ;; 04) scr="$S04" ;; 05) scr="$S05" ;; 06) scr="$S06" ;; esac
+  { echo "$FP_01"; _sha "$scr"; printf '%s\n' "$CFG_ALL" "$CONTRAST_PAIRS" "${REFERENCE_QUANTILE:-Q1}" "$MIN_EVENTS_0304" \
+      "$RECLASS_COMP" "$RECLASS_REF"
+    # 03-06 apply stage 02's disclosure gate: a new or changed gate file reruns them.
+    [[ "$1" == "02" ]] || _sha "${WORK_DIR}/${PREFIX}_scheme_horizon_gate.csv"; } | _sha_stdin
+}
+# skip_stage KEY DIR: true (and says so) if KEY's marker matches its fingerprint and every
+# output file it recorded still exists in DIR. Otherwise the stage is about to run: its
+# marker is removed and a start stamp is set (mark_done records files newer than it).
+skip_stage() {
+  local key="$1" dir="${2:-$WORK_DIR}" m="${STAGE_DONE_DIR}/${PREFIX}_$1" fp f ok=0
+  fp="$(stage_fp "$key")"
+  if [[ "$SKIP_EXISTING" == "1" && -n "$fp" && -f "$m" && "$(head -1 "$m" 2>/dev/null)" == "$fp" ]]; then
+    ok=1
+    while IFS= read -r f; do [[ -z "$f" || -f "$dir/$f" ]] || { ok=0; break; }; done < <(tail -n +2 "$m")
+  fi
+  if [[ "$ok" == "1" ]]; then
+    echo "  ↷ stage $key: outputs exist from a completed run with identical inputs, scripts and settings — skipped (--skip-existing=0 reruns it)"
+    SKIPPED_STAGES+=("$key"); return 0
+  fi
+  rm -f "$m"; mkdir -p "$STAGE_DONE_DIR"; : > "${STAGE_DONE_DIR}/.stamp_${PREFIX}_${key}"
+  return 1
+}
+# mark_done KEY DIR PATTERN: record the fingerprint and the files PATTERN* written in DIR since the stamp.
+mark_done() {
+  local key="$1" dir="${2:-$WORK_DIR}" pat="${3:-${PREFIX}_}" fp stamp
+  fp="$(stage_fp "$key")"; [[ -n "$fp" ]] || return 0
+  stamp="${STAGE_DONE_DIR}/.stamp_${PREFIX}_${key}"
+  { echo "$fp"
+    if [[ -f "$stamp" ]]; then
+      find "$dir" -maxdepth 1 -type f -name "${pat}*" -newer "$stamp" -exec basename {} \; | while IFS= read -r b; do
+        if [[ "$dir" != "$WORK_DIR" ]] || own_file "$b"; then echo "$b"; fi; done
+    fi
+  } > "${STAGE_DONE_DIR}/${PREFIX}_${key}"
+  rm -f "$stamp"
+}
+# Files of THIS run only (a sibling layer sharing --out-dir has a longer prefix starting with ours).
+own_file() {
+  local b="$1" rest
+  [[ "$b" == "${PREFIX}_"* ]] || return 1
+  rest="${b#"${PREFIX}_"}"
+  case "$rest" in prospective_*|incidentLag*d_*) return 1 ;; esac
+  return 0
+}
+
+# ============================== Stage 01 (main, lag 0) ==============================
+if [[ "$RUN_01" == "1" ]] && ! skip_stage 01; then
+  # Refitting: no later stage of THIS run may be skipped on top of the new fit (exact names, so a
+  # sibling layer's markers, whose prefix starts with ours, are untouched). Outputs of later stages
+  # that are NOT rerun now describe the old fit: remove them (their markers list them) so they are
+  # not republished next to the new one, and remove the stage-02 disclosure gate, which stage 02
+  # (or, failing that, stage 06) decides again for the new data.
+  for _k in 02 03 04 05 06; do
+    _m="${STAGE_DONE_DIR}/${PREFIX}_${_k}"; _run_var="RUN_${_k}"
+    if [[ -f "$_m" && "${!_run_var}" != "1" ]]; then
+      tail -n +2 "$_m" | while IFS= read -r _f; do [[ -n "$_f" ]] && rm -f "${WORK_DIR}/${_f}"; done
+      echo "  Note: stage ${_k} is not rerun, so its outputs from the previous fit were removed."
+    fi
+    rm -f "$_m"
+  done
+  rm -f "${WORK_DIR}/${PREFIX}_scheme_horizon_gate.csv"
+  rm -f "${STAGE_DONE_DIR}/${PREFIX}_01_lag"*
+  info "01 — fitting multi-PRS Cox models (M0-M7$([[ "$HAS_PROG_ADJ" == "1" ]] && echo " + M3a-M7a"))"
   run_stage 01 "$S01" \
     --prs_file        "$ONSET_PRS_PATH" \
     --prs_col         "$ONSET_COL" \
@@ -933,25 +1215,12 @@ if [[ "$RUN_01" == "1" ]]; then
     --time_points     "$TIME_POINTS" \
     --outdir          "$WORK_DIR" \
     "${MULTI_PRS_ARGS[@]}"
-fi
-
-# ============================== Stage 03 ==============================
-if [[ "$RUN_03" == "1" ]]; then
-  info "03 — discrimination metrics (AUC, Brier, iAUC, IBS)"
-  [[ -f "$FM_MAIN" && -f "$DT_MAIN" ]] || die "Missing 01 outputs — run stage 01 first."
-  run_stage 03 "$S03" \
-    --fitted_models  "$FM_MAIN" \
-    --data_processed "$DT_MAIN" \
-    --prefix "$PREFIX" \
-    --contrast_pairs "$CONTRAST_PAIRS" \
-    --time_points "$TIME_POINTS" \
-    --min_events "$MIN_EVENTS_0304" \
-    $(uset) \
-    --outdir "$WORK_DIR"
+  mark_done 01
 fi
 
 # ============================== Stage 02 ==============================
-if [[ "$RUN_02" == "1" ]]; then
+# Runs before 03-06: it decides the disclosure gate (scheme_horizon_gate.csv) that 03-06 reuse.
+if [[ "$RUN_02" == "1" ]] && ! skip_stage 02; then
   info "02 — Kaplan-Meier curves by PRS quantile groups"
   [[ -f "$FM_MAIN" && -f "$DT_MAIN" ]] || die "Missing 01 outputs — run stage 01 first."
   KM_ARGS=(--models_file "$FM_MAIN" --data_file "$DT_MAIN" --outdir "$WORK_DIR"
@@ -969,10 +1238,28 @@ if [[ "$RUN_02" == "1" ]]; then
     [[ "$RMST_N_BOOT" -gt 0 ]] && KM_ARGS+=(--rmst_bootstrap --rmst_n_boot "$RMST_N_BOOT")
   fi
   run_stage 02 "$S02" "${KM_ARGS[@]}"
+  mark_done 02
+fi
+
+# ============================== Stage 03 ==============================
+if [[ "$RUN_03" == "1" ]] && ! skip_stage 03; then
+  info "03 — discrimination metrics (AUC, Brier, iAUC, IBS)"
+  [[ -f "$FM_MAIN" && -f "$DT_MAIN" ]] || die "Missing 01 outputs — run stage 01 first."
+  run_stage 03 "$S03" \
+    --fitted_models  "$FM_MAIN" \
+    --data_processed "$DT_MAIN" \
+    --prefix "$PREFIX" \
+    --contrast_pairs "$CONTRAST_PAIRS" \
+    --min_cell_count "$MIN_CELL_COUNT" \
+    --time_points "$TIME_POINTS" \
+    --min_events "$MIN_EVENTS_0304" \
+    $(uset) \
+    --outdir "$WORK_DIR"
+  mark_done 03
 fi
 
 # ============================== Stage 04 ==============================
-if [[ "$RUN_04" == "1" ]]; then
+if [[ "$RUN_04" == "1" ]] && ! skip_stage 04; then
   info "04 — reclassification (IDI / NRI)"
   [[ -f "$FM_MAIN" && -f "$DT_MAIN" ]] || die "Missing 01 outputs — run stage 01 first."
   run_stage 04 "$S04" \
@@ -984,12 +1271,14 @@ if [[ "$RUN_04" == "1" ]]; then
     --comparison_model "$RECLASS_COMP" \
     --time_points "$TIME_POINTS" \
     --min_events "$MIN_EVENTS_0304" \
+    --min_cell_count "$MIN_CELL_COUNT" \
     $(uset) \
     --outdir "$WORK_DIR"
+  mark_done 04
 fi
 
 # ============================== Stage 05 ==============================
-if [[ "$RUN_05" == "1" ]]; then
+if [[ "$RUN_05" == "1" ]] && ! skip_stage 05; then
   info "05 — calibration"
   [[ -f "$FM_MAIN" && -f "$DT_MAIN" ]] || die "Missing 01 outputs — run stage 01 first."
   run_stage 05 "$S05" \
@@ -1000,10 +1289,11 @@ if [[ "$RUN_05" == "1" ]]; then
     --prefix "$PREFIX" \
     $(uset) \
     --outdir "$WORK_DIR"
+  mark_done 05
 fi
 
 # ============================== Stage 06 ==============================
-if [[ "$RUN_06" == "1" ]]; then
+if [[ "$RUN_06" == "1" ]] && ! skip_stage 06; then
   info "06 — cumulative incidence & clinical utility"
   [[ -f "$FM_MAIN" ]] || die "Missing 01 output — run stage 01 first."
   # 06 expects an actual stratum LABEL here, not the word "lowest" (which 01
@@ -1014,26 +1304,42 @@ if [[ "$RUN_06" == "1" ]]; then
            --reference_quantile "${REFERENCE_QUANTILE:-Q1}"
            --prefix "$PREFIX" --score_role "$SCORE_ROLE" --role_quantiles "$ROLE_QUANTILES"
            --risk_model "$RISK_MODEL" --min_cell_count "$MIN_CELL_COUNT")
-  [[ "$ENABLE_CLINICAL_UTILITY" == "1" ]] && CI_ARGS+=(--enable_clinical_utility)
+  [[ "$ENABLE_CLINICAL_UTILITY" == "1" ]] && CI_ARGS+=(--enable_clinical_utility --high_risk_threshold "$HIGH_RISK_THRESHOLD"
+                                                 --utility_models "$UTILITY_MODELS" --nb_pairs "$NB_PAIRS"
+                                                 --nb_thresholds "$NB_THRESHOLDS" --nb_bootstrap "$NB_BOOTSTRAP"
+                                                 --nb_priority_times "$NB_PRIORITY_TIMES")
+  [[ "$ENABLE_CLINICAL_UTILITY" == "1" && "$DECISION_CURVES_ALL_TIMES" == "1" ]] && CI_ARGS+=(--decision_curves_all_times)
   [[ "$BOOTSTRAP_RISK_DIFFERENCES" == "1" ]] && CI_ARGS+=(--bootstrap_risk_differences)
+  # Optional outputs of an earlier run (clinical utility, risk-difference bootstrap) would
+  # otherwise stay in intermediate/ and be republished next to outputs they no longer match.
+  if [[ "$ENABLE_CLINICAL_UTILITY" != "1" ]]; then
+    rm -f "${WORK_DIR}/${PREFIX}_net_benefit.csv" "${WORK_DIR}/${PREFIX}_delta_net_benefit.csv" "${WORK_DIR}/${PREFIX}_clinical_utility_metrics.csv" \
+          "${WORK_DIR}/${PREFIX}_population_attributable_fraction.csv" "${WORK_DIR}/${PREFIX}_max_observed_cumulative_risk.csv" \
+          "${WORK_DIR}/${PREFIX}_nns_"*.csv "${WORK_DIR}/${PREFIX}_decision_curve"*
+  fi
+  [[ "$BOOTSTRAP_RISK_DIFFERENCES" == "1" ]] || rm -f "${WORK_DIR}/${PREFIX}_bootstrap_ci.csv"
+  rm -f "${WORK_DIR}/${PREFIX}_delta_net_benefit.csv"   # always rewritten; a stale one must not be republished
   run_stage 06 "$S06" "${CI_ARGS[@]}" $(uset) --outdir "$WORK_DIR"
+  mark_done 06
 fi
 
-# ============================== Lag sensitivity sweep (Layer 3) ==============================
+# ============================== Lag sensitivity sweep (Layer 1 washout) ==============================
 # The main run above is lag 0 (primary). Here we re-run STAGE 01 ONLY for each
 # additional lag (lag sensitivity concerns the key tests, not the metric curves),
 # then assemble a compact summary. Skipped if RUN_01=0 or LAG_DAYS has only 0.
 if [[ "$RUN_01" == "1" ]]; then
   LAG_DIR="${WORK_DIR}/lag_sensitivity"
+  LAG_ARR=()
   IFS=',' read -ra LAG_ARR <<< "$LAG_DAYS"
   RAN_LAGS=()
-  for L in "${LAG_ARR[@]}"; do
+  for L in ${LAG_ARR[@]+"${LAG_ARR[@]}"}; do
     L="$(echo "$L" | tr -d '[:space:]')"
     [[ "$L" == "0" || -z "$L" ]] && continue
     mkdir -p "$LAG_DIR"
-    info "Lag sensitivity: refitting M0-M7 with washout > ${L} days (stage 01 only)"
+    if skip_stage "01_lag${L}" "$LAG_DIR"; then RAN_LAGS+=("$L"); continue; fi
+    info "Lag sensitivity: refitting M0-M7$([[ "$HAS_PROG_ADJ" == "1" ]] && echo " + M3a-M7a") with washout > ${L} days (stage 01 only)"
     LAG_PREFIX="${BASE_STEM}_lag${L}"
-    run_stage "01 (lag ${L}d)" "$S01" \
+    RUN_STAGE_NONFATAL=1 run_stage "01 (lag ${L}d)" "$S01" \
       --prs_file        "$ONSET_PRS_PATH" \
       --prs_col         "$ONSET_COL" \
       --pheno_file      "$PHENO_PATH" \
@@ -1050,6 +1356,7 @@ if [[ "$RUN_01" == "1" ]]; then
       --outdir          "$LAG_DIR" \
       "${MULTI_PRS_ARGS[@]}" \
       || echo "  ⚠ lag ${L} run failed (likely too few events after washout); continuing"
+    [[ -f "${LAG_DIR}/${LAG_PREFIX}_model_lrt_ladder.csv" ]] && mark_done "01_lag${L}" "$LAG_DIR" "${LAG_PREFIX}_"
     RAN_LAGS+=("$L")
   done
 
@@ -1074,13 +1381,21 @@ for (L in lags) {
   if (file.exists(cmp_f)) { cm <- fread(cmp_f); n <- max(cm$n, na.rm=TRUE); ev <- max(cm$n_events, na.rm=TRUE) }
   grab <- function(tst) { r <- lad[lad$test==tst]; if (nrow(r)) c(chisq=r$chisq[1], p=r$p[1], dC=r$delta_cindex[1]) else c(chisq=NA,p=NA,dC=NA) }
   m4 <- grab("M4_vs_M1"); m5 <- grab("M5_vs_M2"); m7 <- grab("M7_vs_M6")
-  rows[[length(rows)+1]] <- data.table(lag_days=L, N=n, events=ev,
+  row <- data.table(lag_days=L, N=n, events=ev,
     M4vsM1_chisq=m4["chisq"], M4vsM1_p=m4["p"], M4vsM1_dCindex=m4["dC"],
     M5vsM2_chisq=m5["chisq"], M5vsM2_p=m5["p"], M5vsM2_dCindex=m5["dC"],
     M7vsM6_chisq=m7["chisq"], M7vsM6_p=m7["p"], M7vsM6_dCindex=m7["dC"])
+  # Adjusted progression PRS tests, when that score was supplied.
+  if (any(lad$test %in% c("M4a_vs_M1","M5a_vs_M2","M7a_vs_M6"))) {
+    m4a <- grab("M4a_vs_M1"); m5a <- grab("M5a_vs_M2"); m7a <- grab("M7a_vs_M6")
+    row[, `:=`(M4avsM1_chisq=m4a["chisq"], M4avsM1_p=m4a["p"], M4avsM1_dCindex=m4a["dC"],
+               M5avsM2_chisq=m5a["chisq"], M5avsM2_p=m5a["p"], M5avsM2_dCindex=m5a["dC"],
+               M7avsM6_chisq=m7a["chisq"], M7avsM6_p=m7a["p"], M7avsM6_dCindex=m7a["dC"])]
+  }
+  rows[[length(rows)+1]] <- row
 }
 if (length(rows)) {
-  out <- rbindlist(rows)
+  out <- rbindlist(rows, fill=TRUE)
   setorder(out, lag_days)
   # Write to WORK_DIR (intermediate), NOT final/. The publish step clears
   # final/${PREFIX}* before republishing from WORK_DIR, so a file written straight
@@ -1107,7 +1422,11 @@ info "Publishing shareable summaries to: $FINAL_DIR"
 # Scoped to ${PREFIX}* so a sibling layer sharing --out-dir is untouched. Safe with
 # --run-0N=0: WORK_DIR keeps every earlier stage's output and all are recopied.
 shopt -s nullglob
-stale=("$FINAL_DIR/${PREFIX}"*)
+# Files of THIS run only. A sibling layer sharing --out-dir has a longer prefix that starts with
+# ours (e.g. <stem>_prospective_..., <stem>_incidentLag30d_...); it is neither cleared nor
+# republished here, so it keeps the --min-cell-count / --publish-figures it was run with.
+stale=()
+for f in "$FINAL_DIR/${PREFIX}_"*; do own_file "$(basename "$f")" && stale+=("$f"); done
 if (( ${#stale[@]} )); then
   rm -f "${stale[@]}"
   echo "  Cleared ${#stale[@]} previously published file(s) for ${PREFIX}*"
@@ -1122,8 +1441,10 @@ is_publishable() {
     # per-individual or environment-specific → never publish.
     # NOTE both *.log and *log.txt: stages write logs under both conventions, and
     # the loop below walks every file, not just .csv/.png/.pdf.
-    *risk_movement*|*reclassification_table.csv|*.rds|*.log|*log.txt|*load_models.R) return 1 ;;   # individual-level or count cross-tabs -> private
+    # reclassification_plot is a one-point-per-person scatter (individual-level) -> private.
+    *risk_movement*|*reclassification_table.csv|*reclassification_plot*|*.rds|*.log|*log.txt|*load_models.R) return 1 ;;   # individual-level or count cross-tabs -> private
   esac
+  if [[ "$PUBLISH_FIGURES" == "0" ]]; then case "$1" in *.png|*.pdf) return 1 ;; esac; fi
   case "$1" in
     *model_comparison.csv|*model_lrt_ladder.csv|*all_coefficients.csv|*ph_tests.csv) return 0 ;;
     *run_status.csv|*run_status_discrimination.csv|*prs_vif_clinical.csv) return 0 ;;
@@ -1132,7 +1453,11 @@ is_publishable() {
     *final_analysis_summary.csv|*pre_alignment_summary.csv|*trajectory_summary.csv) return 0 ;;
     *source_phenotype_timing_qc.csv|*final_analysis_timing_qc.csv) return 0 ;;
     *trajectory_attrition.csv|*horizon_support.csv) return 0 ;;
-    *time_summary.csv|*time_support.csv|*followup_reverseKM.csv) return 0 ;;
+    *scheme_horizon_gate.csv) return 0 ;;   # disclosure decisions per scheme x horizon (no counts)
+    *time_summary.csv|*followup_reverseKM.csv) return 0 ;;
+    # *time_support.csv is NOT published: it lists every distinct event time with G-hat,
+    # from which individual event times and small censoring counts follow. The requested-
+    # horizon audit (requested_timepoints_audit/ghat) carries the QC signal.
     *requested_timepoints_audit.csv|*requested_timepoints_ghat.csv) return 0 ;;
     *discrimination_summary.csv|*rr_auc_by_time.csv|*rr_brier_curve.csv|*tdauc_results.csv) return 0 ;;
     *rr_iauc_by_time.csv|*rr_ibs_by_time.csv|*rr_auc_contrasts.csv|*rr_brier_contrasts.csv) return 0 ;;
@@ -1147,8 +1472,8 @@ is_publishable() {
     # both the per-stratification (risk_table_Q5.csv) and combined (risk_table.csv) forms
     *risk_table_*.csv|*risk_table.csv) return 0 ;;
     *risk_per_sd.csv|*risk_advancement_period.csv|*bootstrap_ci.csv) return 0 ;;
-    # opt-in clinical-utility outputs (aggregate; only produced with the flag)
-    *net_benefit.csv|*clinical_utility_metrics.csv|*population_attributable_fraction.csv) return 0 ;;
+    # clinical-utility outputs (aggregate; on by default, off with --no-clinical-utility)
+    *net_benefit.csv|*delta_net_benefit.csv|*clinical_utility_metrics.csv|*population_attributable_fraction.csv) return 0 ;;
     *nns_*.csv|*max_observed_cumulative_risk.csv) return 0 ;;
     # opt-in reclassification aggregates (stage 04; only exist with --run-04=1)
     *idi_results.csv|*nri_continuous.csv|*nri_categorical.csv|*nri_*.csv) return 0 ;;
@@ -1161,7 +1486,6 @@ is_publishable() {
     *auc_*.png|*auc_*.pdf|*pe_curve*.png|*pe_curve*.pdf) return 0 ;;
     *cumulative_incidence_*.png|*cumulative_incidence_*.pdf) return 0 ;;
     *decision_curve_*.png|*decision_curve_*.pdf|*decision_curve.png|*decision_curve.pdf) return 0 ;;
-    *reclassification_plot*.png|*reclassification_plot*.pdf) return 0 ;;
     *forest*.png|*forest*.pdf|*slope_trajectory*.png|*slope_trajectory*.pdf) return 0 ;;
     *ici_trajectory*.png|*ici_trajectory*.pdf) return 0 ;;
   esac
@@ -1175,7 +1499,7 @@ published=0; withheld=0; withheld_names=()
 # The QC signal (time, ghat, pass/fail, thresholds) is retained.
 needs_sanitize() {
   case "$1" in
-    *requested_timepoints_audit.csv|*time_support.csv|*ghat_censoring.csv|*cal_times_ghat_audit.csv) return 0 ;;
+    *requested_timepoints_audit.csv|*ghat_censoring.csv|*cal_times_ghat_audit.csv) return 0 ;;
     *reclassification_times_ghat_audit.csv) return 0 ;;   # same n_events_by_t / n_at_risk columns
     # horizon_support: per-stratum counts (n, n_at_risk_at_end, n_events_by_end) let a hidden
     # small stratum be recovered from the published total in a two-stratum analysis. Strip them;
@@ -1200,38 +1524,46 @@ is_lagsummary() { case "$1" in *lag_sensitivity_summary.csv) return 0 ;; esac; r
 for f in "$WORK_DIR"/*; do
   [[ -f "$f" ]] || continue
   base="$(basename "$f")"
+  own_file "$base" || continue
   if is_publishable "$base"; then
     if needs_sanitize "$base"; then
-      PRS_IN="$f" PRS_OUT="$FINAL_DIR/$base" Rscript - <<'SAN' && published=$((published+1))
+      PRS_IN="$f" PRS_OUT="$FINAL_DIR/$base" PRS_GATE="${WORK_DIR}/${PREFIX}_scheme_horizon_gate.csv" PRS_T="$MIN_CELL_COUNT" \
+        Rscript - <<'SAN' && published=$((published+1))
 suppressPackageStartupMessages(library(data.table))
 d <- fread(Sys.getenv("PRS_IN"))
 # Union of count columns across the sanitized QC/audit tables; intersect() drops only
 # those present (n_events_by_t/n_at_risk for the time audits; n/n_at_risk_at_end/
 # n_events_by_end for horizon_support). The remaining columns are the QC signal.
-drop <- intersect(c("n_events_by_t","n_at_risk","n","n_at_risk_at_end","n_events_by_end"), names(d))
+# max_baseline_time = one person's last follow-up time (per stratum): not published.
+drop <- intersect(c("n_events_by_t","n_at_risk","n","n_at_risk_at_end","n_events_by_end","max_baseline_time"), names(d))
 if (length(drop)) d[, (drop) := NULL]
+# Censoring survival G(h) x N is the number censored by h: publish it only where stage 02's gate
+# lets the whole cohort be published at h (per-stratum values never: strata are not gated).
+gcols <- intersect(c("ghat", "censoring_survival", "G_at_horizon"), names(d))
+tcol <- intersect(c("time_years", "horizon", "time"), names(d))[1]
+if (length(gcols) && nrow(d)) {
+  g <- tryCatch(fread(Sys.getenv("PRS_GATE")), error = function(e) NULL)
+  thr <- suppressWarnings(as.numeric(Sys.getenv("PRS_T")))
+  okg <- !is.null(g) && ".all" %in% g$scheme && (!"min_cell_count" %in% names(g) || isTRUE(all(g$min_cell_count == thr)))
+  pass <- if (okg && !is.na(tcol)) {
+    key <- paste(g$scheme, signif(g$horizon, 10)); v <- g$pass[match(paste(".all", signif(as.numeric(d[[tcol]]), 10)), key)]
+    !is.na(v) & v } else rep(FALSE, nrow(d))
+  if ("stratum" %in% names(d)) pass <- pass & d$stratum == "(all)"
+  for (cc in gcols) d[!pass, (cc) := NA]
+}
 fwrite(d, Sys.getenv("PRS_OUT"))
 SAN
     elif is_attrition "$base"; then
       PRS_IN="$f" PRS_OUT="$FINAL_DIR/$base" MIN_CELL_COUNT="$MIN_CELL_COUNT" Rscript - <<'ATT' && published=$((published+1))
 suppressPackageStartupMessages(library(data.table))
+source(file.path(Sys.getenv("PRS_SCRIPT_DIR"), "prs_risk_utils.R"))
 d <- fread(Sys.getenv("PRS_IN"))
 thr <- suppressWarnings(as.integer(Sys.getenv("MIN_CELL_COUNT"))); if (is.na(thr)) thr <- 10L
 drop <- intersect(c("N_removed","events_removed"), names(d))       # always drop: derivable + leak-prone
 if (length(drop)) d[, (drop) := NULL]
-n <- nrow(d)
-if (n >= 3L) {                                                     # need interior rows to blank
-  small <- FALSE
-  for (col in intersect(c("N_remaining","events_remaining"), names(d))) {
-    v <- suppressWarnings(as.numeric(d[[col]])); rem <- -diff(v)   # rem[i] = row i -> row i+1 removal
-    if (any(is.finite(rem) & rem > 0 & rem < thr)) small <- TRUE
-  }
-  if (small) {
-    ir <- 2:(n - 1L)                                              # interior rows; keep start + final
-    for (col in intersect(c("N_remaining","events_remaining"), names(d)))
-      d[ir, (col) := NA_integer_]
-  }
-}
+# Rule D: a published step may not remove 1..T-1 people, events or non-events; failing steps
+# are merged into the next one (coarsen_attrition, prs_risk_utils.R). First and final rows kept.
+d <- coarsen_attrition(d, thr)
 fwrite(d, Sys.getenv("PRS_OUT"))
 ATT
     elif is_lagsummary "$base"; then
@@ -1246,16 +1578,27 @@ if (n >= 2L) {                                       # rows are sorted by lag (l
     v <- suppressWarnings(as.numeric(d[[col]])); rem <- -diff(v)   # lag i -> lag i+1 removal
     if (any(is.finite(rem) & rem > 0 & rem < thr)) small <- TRUE
   }
+  if (all(c("N","events") %in% names(d))) {                        # non-events removed
+    rem <- -diff(suppressWarnings(as.numeric(d$N) - as.numeric(d$events)))
+    if (any(is.finite(rem) & rem > 0 & rem < thr)) small <- TRUE
+  }
   if (small) for (col in intersect(c("N","events"), names(d))) d[2:n, (col) := NA_integer_]  # keep lag 0
 }
 fwrite(d, Sys.getenv("PRS_OUT"))
 LAG
     else
-      cp -f "$f" "$FINAL_DIR/" && published=$((published+1))
+      if [[ "$base" == *.csv && ! -s "$f" ]]; then
+        # Every row of this table was suppressed and the stage wrote an empty file: publish a
+        # one-row placeholder instead, so readers (fread, text export) see an explicit table.
+        printf 'minimum_cell_count_pass,suppression_reason\nFALSE,all_rows_suppressed\n' > "$FINAL_DIR/$base" && published=$((published+1))
+      else
+        cp -f "$f" "$FINAL_DIR/" && published=$((published+1))
+      fi
     fi
   else
     case "$base" in
-      *risk_movement*|*reclassification_table.csv|*ci_curves_*|*km_curve_data*|*.rds|*.log|*log.txt|*load_models.R) ;;   # expected private (individual-level / count cross-tabs / dense event-time), no need to report
+      *risk_movement*|*reclassification_table.csv|*reclassification_plot*|*ci_curves_*|*km_curve_data*|*time_support.csv|*.rds|*.log|*log.txt|*load_models.R) ;;   # expected private (individual-level / count cross-tabs / dense event-time), no need to report
+      *.png|*.pdf) [[ "$PUBLISH_FIGURES" == "0" ]] || { withheld=$((withheld+1)); withheld_names+=("$base"); } ;;   # withheld by --publish-figures=0: expected
       *) withheld=$((withheld+1)); withheld_names+=("$base") ;;
     esac
   fi
@@ -1287,6 +1630,13 @@ cat(sprintf("  Completeness: core_M0_M7 %s  M4vsM1 %s  M5vsM2 %s  M7vsM6 %s  dAU
             ck(core), ck(m4), ck(m5), ck(m7), ck(dauc), ck(dbri)))
 complete <- isTRUE(core) && isTRUE(m4) && isTRUE(m5) && isTRUE(m7) &&
             (is.null(rsd) || (isTRUE(dauc) && isTRUE(dbri)))
+# Adjusted progression PRS (present only when supplied). dAUC/dBrier above already
+# cover its contrasts, which the driver adds to --contrast_pairs.
+if ("M4a_vs_M1_available" %in% names(rs)) {
+  m4a <- g(rs,"M4a_vs_M1_available"); m5a <- g(rs,"M5a_vs_M2_available"); m7a <- g(rs,"M7a_vs_M6_available")
+  cat(sprintf("  Adjusted progression PRS: M4avsM1 %s  M5avsM2 %s  M7avsM6 %s\n", ck(m4a), ck(m5a), ck(m7a)))
+  complete <- complete && isTRUE(m4a) && isTRUE(m5a) && isTRUE(m7a)
+}
 if (complete) cat("  RUN COMPLETE: yes\n") else {
   cat("  RUN COMPLETE: NO\n")
   cat("  ⚠ One or more primary tests / paired contrasts are missing — review before returning final/.\n")
@@ -1294,4 +1644,11 @@ if (complete) cat("  RUN COMPLETE: yes\n") else {
 RSTAT
 fi
 
+(( ${#SKIPPED_STAGES[@]} )) && echo "  Skipped (outputs already existed for identical inputs/settings): ${SKIPPED_STAGES[*]}"
+if [[ "$RUN_TYPE" == "sensitivity" ]]; then
+  echo "  ⚠ DISCLOSURE: this is a sensitivity run of the primary Layer 2 analysis (incident lag / incident-only T1)."
+  echo "    Its tables differ from the primary run's by the people it leaves out, a count that can be below"
+  echo "    --min-cell-count and is not checked across runs. Return it only if the coordinating team asks for it,"
+  echo "    after checking those differences locally (or not at all at strict sites)."
+fi
 info "Pipeline finished: ${COHORT}_${ANCESTRY}_${TRAIT}  (mode: ${ANALYSIS_MODE})"

@@ -152,10 +152,13 @@ option_list <- list(
               help=paste("Score every fitted model including the per-quantile helpers.",
                          "Default scores only the M0-M7 ladder, which keeps the pairwise",
                          "contrast tables interpretable. [default: FALSE]")),
+  make_option("--min_cell_count", type="integer", default=NULL,
+              help="Disclosure threshold T; must match the stage-02 gate file (scheme_horizon_gate.csv) [driver passes it]"),
   make_option("--contrast_pairs", type="character", default="M4:M1,M5:M2,M7:M6",
               help=paste("Comma-separated MODEL:REFERENCE pairs to flag as key paired contrasts",
                          "in rr_auc_contrasts.csv / rr_brier_contrasts.csv. Accepts manuscript",
-                         "model ids (resolved via metadata$model_map) or raw model names.",
+                         "model ids (resolved via metadata$model_map) or raw model names. The driver adds",
+                         "M4a:M1,M5a:M2,M7a:M6 when the adjusted progression PRS is supplied.",
                          "[default: M4:M1,M5:M2,M7:M6 — the two co-primaries + confirmation]")),
   make_option("--skip_ci", action="store_true", default=FALSE,
               help="Skip confidence intervals (faster) [default: FALSE]"),
@@ -215,6 +218,7 @@ DT <- readRDS(opt$data_processed)
 # Construct prefix (auto if not provided)
 if (nchar(opt$prefix) > 0) {
   prefix <- paste0(opt$prefix, "_03_discrimination_metrics_")
+  .gate_file <- file.path(opt$outdir, paste0(opt$prefix, "_scheme_horizon_gate.csv"))
 } else {
   base_prefix_parts <- c()
   if (!is.null(results$metadata$options$cohort) && results$metadata$options$cohort != "") {
@@ -322,6 +326,42 @@ valid_time_points <- ghat_results[status == "PASS", time_years]
 if (length(valid_time_points) == 0) stop("No time points passed guards (G-hat, events, at-risk).")
 cat("Valid times after guards:", paste(valid_time_points, collapse=", "), "\n\n")
 
+# Whole-cohort disclosure decisions from stage 02's gate file (scheme ".all"); fail closed.
+if (!exists(".gate_file")) .gate_file <- NULL
+.cohort_ok <- function(times) {
+  g <- if (!is.null(.gate_file) && file.exists(.gate_file)) tryCatch(fread(.gate_file), error = function(e) NULL) else NULL
+  if (is.null(g) || !".all" %in% g$scheme || ("min_cell_count" %in% names(g) && !is.null(opt$min_cell_count) &&
+      !isTRUE(all(g$min_cell_count == opt$min_cell_count)))) return(rep(FALSE, length(times)))
+  key <- paste(g$scheme, signif(g$horizon, 10)); ok <- g$pass[match(paste(".all", signif(as.numeric(times), 10)), key)]
+  ok[is.na(ok)] <- FALSE; ok
+}
+.blank_null <- function(dt, cols, null_cols = "model") {
+  if (is.null(dt) || !nrow(dt) || !"time_years" %in% names(dt)) return(dt)
+  isnull <- Reduce(`|`, lapply(intersect(null_cols, names(dt)), function(cc) as.character(dt[[cc]]) == "Null model"))
+  bad <- isnull & !.cohort_ok(dt$time_years)
+  if (any(bad)) for (cc in intersect(cols, names(dt))) data.table::set(dt, i = which(bad), j = cc, value = NA)
+  dt
+}
+
+# Disclosure (rule I): at a horizon where stage 02's gate withholds the whole cohort, AUC(t) x
+# cases x controls is an integer when nobody is censored before t (and the null-model Brier is
+# F(1-F)), so the cohort's events by t follow. Such horizons are not scored at all, which also
+# keeps them out of the integrated metrics.
+if (length(valid_time_points)) {
+  .cok <- .cohort_ok(valid_time_points)
+  if (any(!.cok)) cat("Disclosure: horizon(s)", paste(valid_time_points[!.cok], collapse = ", "),
+                      "not scored (whole cohort withheld there by the stage-02 gate)\n")
+  valid_time_points <- valid_time_points[.cok]
+  if (!length(valid_time_points)) {
+    cat("  ⚠ No horizon passes the whole-cohort gate; discrimination skipped.\n")
+    fwrite(data.table(key_contrasts_requested = "", paired_delta_AUC_available = FALSE,
+                      paired_delta_Brier_available = FALSE, note = "no horizon passes the whole-cohort disclosure gate"),
+           file.path(opt$outdir, paste0(prefix, "run_status_discrimination.csv")))
+    sink(type = "message"); sink(type = "output"); close(log_con)
+    quit(save = "no", status = 0)
+  }
+}
+
 # Integration horizon τ
 tau <- if (is.na(opt$tau)) max(valid_time_points) else min(opt$tau, max(valid_time_points))
 cat("Integration horizon (tau):", tau, "years\n\n")
@@ -393,6 +433,7 @@ if (auc_engine %in% c("timeroc", "both")) {
   }
 }
 
+
 # ==============================================================================
 # INTEGRATED METRICS & PREDICTION-ERROR CURVES (riskRegression::Score)
 # ==============================================================================
@@ -432,6 +473,27 @@ if (opt$compute_integrated || auc_engine %in% c("riskregression", "both")) {
   # a single valid time; only the INTEGRATED metrics, which need >=2 points, are
   # skipped when the grid is too sparse.
   times_rr <- sort(unique(valid_time_points[valid_time_points <= tau & valid_time_points > 0]))
+  # A stratified (prospective) model has no prediction beyond a stratum's own follow-up; Score()
+  # stops on NA risk. Keep the horizons every scored model predicts for everyone.
+  if (length(times_rr)) {
+    fin <- vapply(times_rr, function(t) all(vapply(model_objs, function(m) {
+      r <- tryCatch(riskRegression::predictRisk(m, newdata = DT, times = t), error = function(e) NA_real_)
+      all(is.finite(r)) }, logical(1))), logical(1))
+    if (any(!fin)) cat("  Note: horizon(s)", paste(times_rr[!fin], collapse = ", "),
+                       "dropped: beyond the follow-up of a model stratum (no prediction for everyone)\n")
+    times_rr <- times_rr[fin]
+    if (!length(times_rr)) {
+      # Not an error of the run: record it, and let the later stages go ahead.
+      cat("  ⚠ No horizon has a prediction for everyone; riskRegression discrimination skipped.\n")
+      fwrite(data.table(key_contrasts_requested = "", paired_delta_AUC_available = FALSE,
+                        paired_delta_Brier_available = FALSE,
+                        note = "no horizon within the follow-up of every model stratum"),
+             file.path(opt$outdir, paste0(prefix, "run_status_discrimination.csv")))
+      cat("Outputs saved to:", opt$outdir, "\n")
+      sink(type = "message"); sink(type = "output"); close(log_con)
+      quit(save = "no", status = 0)
+    }
+  }
   if (length(times_rr) < 1)
     stop("No supported horizon passed the event/at-risk/G-hat guards; cannot compute discrimination.")
   do_integrated <- length(times_rr) >= 2
@@ -461,7 +523,9 @@ if (opt$compute_integrated || auc_engine %in% c("riskregression", "both")) {
   # ------------------- paired contrasts (delta AUC / delta Brier) -------------
   # Score(contrasts=TRUE) returns ALL pairwise model differences. We label only the
   # PRE-SPECIFIED NESTED contrasts (the manuscript reporting hierarchy) with a
-  # `report_tier` (main_text / extended_data / supplementary) and a canonical
+  # `report_tier` (main_text / extended_data / supplementary, and progression_adj for
+  # the adjusted-progression-score contrasts, which also include the non-nested
+  # adjusted-vs-unadjusted pairs such as M5a:M5) and a canonical
   # `contrast_label` ("Mlarger:Msmaller"); every other pairwise row is left with
   # report_tier = NA so it is not mistaken for a headline result. `is_key_contrast`
   # stays keyed to --contrast_pairs (default M4:M1,M5:M2,M7:M6) so the completeness banner
@@ -480,7 +544,14 @@ if (opt$compute_integrated || auc_engine %in% c("riskregression", "both")) {
   # Fixed reporting hierarchy, as canonical larger-minus-smaller model-id pairs.
   tier_map <- c("M4:M1"="main_text", "M5:M2"="main_text", "M7:M6"="main_text",
                 "M7:M5"="extended_data", "M7:M4"="extended_data",
-                "M1:M0"="supplementary", "M2:M0"="supplementary", "M3:M0"="supplementary")
+                "M1:M0"="supplementary", "M2:M0"="supplementary", "M3:M0"="supplementary",
+                # Collider-bias-adjusted progression score (models present only when supplied):
+                # the same nested contrasts, plus each adjusted model against its unadjusted
+                # counterpart (not nested; Score() still gives a paired difference).
+                "M4a:M1"="progression_adj", "M5a:M2"="progression_adj", "M7a:M6"="progression_adj",
+                "M7a:M5a"="progression_adj", "M7a:M4a"="progression_adj", "M3a:M0"="progression_adj",
+                "M3a:M3"="progression_adj", "M4a:M4"="progression_adj",
+                "M5a:M5"="progression_adj", "M7a:M7"="progression_adj")
   key_labels <- if (!is.null(opt$contrast_pairs) && nzchar(opt$contrast_pairs))
     trimws(strsplit(opt$contrast_pairs, ",")[[1]]) else character(0)
 
@@ -527,9 +598,10 @@ if (opt$compute_integrated || auc_engine %in% c("riskregression", "both")) {
       cat(sprintf("  ⚠ Requested %s key contrast(s) not found in Score() output: %s\n",
                   mtc, paste(miss, collapse=", ")))
     n_nested <- sum(!is.na(ct$report_tier))
+    if (mtc == "Brier") ct <- .blank_null(ct, intersect(c("delta.Brier", "se", "lower", "upper", "p"), names(ct)), null_cols = c("model", "reference"))
     fn <- file.path(opt$outdir, paste0(prefix, "rr_", tolower(mtc), "_contrasts.csv"))
     fwrite(ct, fn); cat("  ✓", basename(fn),
-                        sprintf("(%d contrasts, %d key, %d prespecified nested)\n",
+                        sprintf("(%d contrasts, %d key, %d prespecified)\n",
                                 nrow(ct), sum(ct$is_key_contrast), n_nested))
   }
   # Discrimination completeness fragment for central QC — one column per pair×metric,
@@ -598,6 +670,10 @@ if (opt$compute_integrated || auc_engine %in% c("riskregression", "both")) {
     bcol <- grep("^Brier", names(brier_rr), value = TRUE)[1]
     if (!is.na(bcol)) setnames(brier_rr, bcol, "Brier")
   }
+  # Disclosure: the null model's Brier score is F(1-F) of the cohort KM risk F, and with N and
+  # G-hat it gives the cohort at-risk count exactly; publish it only where stage 02's gate lets
+  # the whole cohort be published at that horizon.
+  brier_rr <- .blank_null(brier_rr, c("Brier", "se", "lower", "upper"))
   fwrite(brier_rr, file.path(opt$outdir, paste0(prefix, "rr_brier_curve.csv")))
   cat("✓ Saved Brier(t): rr_brier_curve.csv\n")
   
@@ -773,6 +849,10 @@ if (!is.null(discrimination_summary) && nrow(discrimination_summary) > 0) {
   ghat_small <- ghat_results[status == "PASS", .(time_years, ghat)]
   discrimination_summary <- merge(discrimination_summary, ghat_small, by = "time_years", all.x = TRUE)
   setorder(discrimination_summary, model, time_years)
+  discrimination_summary <- .blank_null(discrimination_summary, grep("Brier|IBS", names(discrimination_summary), value = TRUE))
+  if ("ghat" %in% names(discrimination_summary)) {
+    gok <- .cohort_ok(discrimination_summary$time_years); discrimination_summary[!gok, ghat := NA_real_]
+  }
   fwrite(discrimination_summary, file.path(opt$outdir, paste0(prefix, "discrimination_summary.csv")))
   cat("✓ Saved combined discrimination_summary.csv\n\n")
 } else {
