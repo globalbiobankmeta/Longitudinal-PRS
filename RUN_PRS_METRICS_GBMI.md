@@ -1060,7 +1060,15 @@ Do not share:
 
 The `final/` folder contains the aggregate outputs and run information needed by the coordinating team.
 
-### Disclosure control in `final/` (v1.0.1-rc5; shared designs v1.3.0)
+Tables by PRS group (Kaplan–Meier, absolute risks, risk differences, number needed to screen, PAF)
+are given for each score: quintiles, deciles and the Bottom/Top 1–20% tails versus the middle, each
+cut on that score and named `<score>_<scheme>`, e.g. `risk_differences_progression_extreme_5.csv`.
+`ROLE_QUANTILES` (driver option `--role-quantiles`, default `all`) restricts the schemes, e.g.
+`Q5,Q10,extreme_5`; the default adds about 10 seconds per layer on MGB Biobank. Runs before v1.0.1-rc6
+cut the extreme tails (`*_extreme_<p>.csv`, no score in the name) on the onset PRS only and slightly
+understated the PAF; resubmitting the same jobs with rc6 removes those files and writes the new ones.
+
+### Disclosure control in `final/` (v1.0.1-rc6; shared designs v1.3.0)
 
 `MIN_CELL_COUNT` (T) is the smallest non-zero count that may appear in, or be derived from, `final/`.
 Counts of 1 to T-1 are suppressed and 0 is allowed. If your rule is "no count of 1 to 20", set

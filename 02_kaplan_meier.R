@@ -200,10 +200,10 @@ option_list <- list(
                          "primary score only, which is the ONSET PRS.")),
   make_option("--min_cell_count", type="integer", default=10,
               help="Disclosure threshold T: smallest publishable non-zero count (counts 1..T-1 are suppressed or made non-derivable; rules G/P/D/I, see the guide section 8) [default: 10]"),
-  make_option("--role_quantiles", type="character", default="Q5,Q10",
-              help=paste("Quantile schemes emitted per role [default: Q5,Q10]. 'all' emits every",
-                         "scheme for every role. Extreme-tail schemes are always kept on the",
-                         "primary score only, to bound output volume.")),
+  make_option("--role_quantiles", type="character", default="all",
+              help=paste("Grouping schemes emitted per role, e.g. 'Q5,Q10,extreme_5' [default: all =",
+                         "every quantile and extreme-tail scheme of stage 01]. Each scheme is cut on",
+                         "the role's own score and named <role>_<scheme>.")),
   make_option("--outdir", type="character", default="output",
               help="Output directory [default: output]"),
   make_option("--prefix", type="character", default="",
@@ -316,14 +316,24 @@ select_role_quantiles <- function(metadata, score_role, role_quantiles) {
   keep_q <- if (identical(role_quantiles, "all")) NULL
             else trimws(strsplit(role_quantiles, ",")[[1]])
   out <- list()
-  # Extreme-tail schemes stay on the primary score only: crossing them with three
-  # roles multiplies the output set several-fold for little added information.
-  legacy <- metadata$quantiles
-  if (!is.null(legacy)) for (k in grep("^extreme_", names(legacy), value = TRUE)) out[[k]] <- legacy[[k]]
+  # Every scheme, extreme tails included, is cut on each displayed role's own score and keyed
+  # <role>_<scheme>. (Up to rc5 the extreme tails were taken from metadata$quantiles, i.e.
+  # cut on the onset score whatever role was displayed, under role-less names.)
   for (r in roles) {
     rl  <- qb[[r]]
     sel <- if (is.null(keep_q)) names(rl) else intersect(names(rl), keep_q)
     for (k in sel) out[[paste0(r, "_", k)]] <- rl[[k]]
+  }
+  # Stage-01 output older than the per-role extreme tails: keep its onset-based extremes,
+  # under names that say so.
+  legacy <- metadata$quantiles
+  want_ext <- if (is.null(keep_q)) TRUE else any(grepl("^extreme_", keep_q))
+  if (want_ext && "onset" %in% roles && !any(grepl("_extreme_", names(out))) && !is.null(legacy)) {
+    lx <- grep("^extreme_", names(legacy), value = TRUE)
+    if (!is.null(keep_q)) lx <- intersect(lx, keep_q)
+    if (length(lx)) cat("  Note: stage-01 output has no per-role extreme tails; the extreme tails shown",
+                        "(", paste(lx, collapse = ", "), ") are cut on the ONSET score. Rerun stage 01.\n")
+    for (k in lx) out[[k]] <- legacy[[k]]
   }
   cat("  Score roles displayed:", paste(roles, collapse = ", "),
       "| stratifications:", length(out), "\n")
@@ -1225,7 +1235,7 @@ if (opt$quantiles == "all") {
 cat("Analyzing:\n")
 for (q in quantiles_to_analyze) {
   q_obj <- quantile_list[[q]]
-  if (grepl("^extreme_", q)) {
+  if (grepl("(^|_)extreme_", q)) {
     cat("  -", q, "(", q_obj$n_groups, "groups)\n")
   } else {
     cat("  -", q, "(", q_obj$n_quantiles, "quantiles)\n")

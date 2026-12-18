@@ -31,7 +31,7 @@ TRAIT="${TRAIT:-}"              # required; e.g. T1D_to_CAD
 OUT_DIR="${OUT_DIR:-}"          # required; each run gets its own output directory
 SCRIPT_DIR="${SCRIPT_DIR:-$(dirname "$(realpath "$0")")}"
 
-PIPELINE_VERSION="1.0.1-rc5"
+PIPELINE_VERSION="1.0.1-rc6"
 COHORT="${COHORT:-MGBB}"
 ANCESTRY="${ANCESTRY:-EUR}"
 PRS_METHOD="${PRS_METHOD:-PRScs}"                # goes into the output prefix (P+T vs PRS-CS)
@@ -91,7 +91,7 @@ MIN_CELL_COUNT="${MIN_CELL_COUNT:-10}"           # disclosure: smallest publisha
 RECLASS_PAIR="${RECLASS_PAIR:-M5:M2}"            # stage 04 comparison:reference (manuscript primary)
 RISK_MODEL="${RISK_MODEL:-M5}"                   # stage 06 model for predicted risk / decision curves
 SCORE_ROLE="${SCORE_ROLE:-all}"                  # which PRS drives 02/06 displays
-ROLE_QUANTILES="${ROLE_QUANTILES:-Q5,Q10}"       # quantile schemes per role
+ROLE_QUANTILES="${ROLE_QUANTILES:-all}"         # grouping schemes per role (Q5/Q10 and extreme tails, each on its own score)
 INCIDENT_LAG_DAYS="${INCIDENT_LAG_DAYS:-0}"
 PROSPECTIVE_T1="${PROSPECTIVE_T1:-both}"   # prospective: include both T1 states, or incident T1 only
 LAG_DAYS="${LAG_DAYS:-0,30,90,365}"              # Layer 1 washout sensitivity sweep; lag 0 = primary
@@ -198,7 +198,8 @@ Downstream model / display selection:
   --risk-model=ID           Stage 06 model for predicted risk / decision curves (default: M5)
   --score-role=STR          Which PRS drives 02/06 displays: all (default) | onset | outcome |
                             progression | progression_adj (comma-separated subset allowed)
-  --role-quantiles=CSV      Quantile schemes per role (default: Q5,Q10; 'all' for every scheme)
+  --role-quantiles=CSV      Grouping schemes per role, e.g. Q5,Q10,extreme_5 (default: all = every
+                            quantile and extreme-tail scheme, each cut on that role's own score)
   --prs-signs=CSV           Prespecified per-PRS direction multipliers, +1/-1, comma-separated in
                             ONSET,PROGRESSION,OUTCOME[,PROGRESSION_ADJ] order. -1 flips that score,
                             +1 keeps it. With an adjusted progression PRS and only three signs, the
@@ -1139,8 +1140,10 @@ stage_fp() {   # fingerprint of stage key $1 (01, 02..06, 01_lag<N>)
     [[ "$1" == "02" ]] || _sha "${WORK_DIR}/${PREFIX}_scheme_horizon_gate.csv"; } | _sha_stdin
 }
 # skip_stage KEY DIR: true (and says so) if KEY's marker matches its fingerprint and every
-# output file it recorded still exists in DIR. Otherwise the stage is about to run: its
-# marker is removed and a start stamp is set (mark_done records files newer than it).
+# output file it recorded still exists in DIR. Otherwise the stage is about to run: the files
+# its previous run recorded are deleted (so an output this version no longer writes, e.g. the
+# role-less extreme_* tables before rc6, is not republished next to the new ones), its marker
+# is removed and a start stamp is set (mark_done records files newer than it).
 skip_stage() {
   local key="$1" dir="${2:-$WORK_DIR}" m="${STAGE_DONE_DIR}/${PREFIX}_$1" fp f ok=0
   fp="$(stage_fp "$key")"
@@ -1152,13 +1155,24 @@ skip_stage() {
     echo "  ↷ stage $key: outputs exist from a completed run with identical inputs, scripts and settings — skipped (--skip-existing=0 reruns it)"
     SKIPPED_STAGES+=("$key"); return 0
   fi
+  if [[ -f "$m" ]]; then
+    while IFS= read -r f; do
+      [[ -n "$f" && "$f" != */* ]] || continue
+      # The disclosure gate is stage 02's decision: only stage 02 (or a refit) may remove it, so
+      # stage 06 never silently rebuilds it for other schemes than the published 02 tables.
+      [[ "$key" == "02" || "$f" != "${PREFIX}_scheme_horizon_gate.csv" ]] || continue
+      if [[ "$dir" != "$WORK_DIR" ]] || own_file "$f"; then rm -f "$dir/$f"; fi
+    done < <(tail -n +2 "$m")
+  fi
   rm -f "$m"; mkdir -p "$STAGE_DONE_DIR"; : > "${STAGE_DONE_DIR}/.stamp_${PREFIX}_${key}"
   return 1
 }
 # mark_done KEY DIR PATTERN: record the fingerprint and the files PATTERN* written in DIR since the stamp.
 mark_done() {
   local key="$1" dir="${2:-$WORK_DIR}" pat="${3:-${PREFIX}_}" fp stamp
-  fp="$(stage_fp "$key")"; [[ -n "$fp" ]] || return 0
+  # Without a fingerprint (--run-01=0) the marker still lists the outputs, so a later rerun can
+  # remove them; its empty first line never matches, so the stage is never skipped on it.
+  fp="$(stage_fp "$key")"
   stamp="${STAGE_DONE_DIR}/.stamp_${PREFIX}_${key}"
   { echo "$fp"
     if [[ -f "$stamp" ]]; then
@@ -1167,6 +1181,22 @@ mark_done() {
     fi
   } > "${STAGE_DONE_DIR}/${PREFIX}_${key}"
   rm -f "$stamp"
+}
+# Role-less extreme-tail tables written before rc6 (<prefix>_<table>_extreme_<p>.*, cut on the
+# onset PRS). rc6 names them <prefix>_<table>_<role>_extreme_<p>.*; remove the old ones whenever
+# stage 02 or 06 runs, so they are never republished next to the new tables.
+remove_legacy_extreme_files() {
+  local f b rest n=0
+  for f in "${WORK_DIR}/${PREFIX}_"*_extreme_*; do
+    [[ -f "$f" ]] || continue
+    b="$(basename "$f")"; own_file "$b" || continue
+    rest="${b#"${PREFIX}_"}"
+    [[ "$rest" =~ _extreme_[0-9.]+ ]] || continue
+    [[ "$rest" =~ (^|_)(onset|outcome|progression|progression_adj)_extreme_[0-9.]+ ]] && continue
+    rm -f "$f"; n=$((n+1))
+  done
+  (( n == 0 )) || echo "  Removed ${n} extreme-tail table(s) of an earlier version (cut on the onset PRS only)."
+  return 0
 }
 # Files of THIS run only (a sibling layer sharing --out-dir has a longer prefix starting with ours).
 own_file() {
@@ -1181,14 +1211,17 @@ own_file() {
 if [[ "$RUN_01" == "1" ]] && ! skip_stage 01; then
   # Refitting: no later stage of THIS run may be skipped on top of the new fit (exact names, so a
   # sibling layer's markers, whose prefix starts with ours, are untouched). Outputs of later stages
-  # that are NOT rerun now describe the old fit: remove them (their markers list them) so they are
-  # not republished next to the new one, and remove the stage-02 disclosure gate, which stage 02
-  # (or, failing that, stage 06) decides again for the new data.
+  # describe the old fit: remove them (their markers list them) so they are not republished next
+  # to the new ones, whether or not the stage is rerun (a rerun stage may no longer write some of
+  # them, e.g. the role-less extreme_* tables before rc6), and remove the stage-02 disclosure gate,
+  # which stage 02 (or, failing that, stage 06) decides again for the new data.
   for _k in 02 03 04 05 06; do
     _m="${STAGE_DONE_DIR}/${PREFIX}_${_k}"; _run_var="RUN_${_k}"
-    if [[ -f "$_m" && "${!_run_var}" != "1" ]]; then
-      tail -n +2 "$_m" | while IFS= read -r _f; do [[ -n "$_f" ]] && rm -f "${WORK_DIR}/${_f}"; done
-      echo "  Note: stage ${_k} is not rerun, so its outputs from the previous fit were removed."
+    if [[ -f "$_m" ]]; then
+      while IFS= read -r _f; do
+        if [[ -n "$_f" && "$_f" != */* ]] && own_file "$_f"; then rm -f "${WORK_DIR}/${_f}"; fi
+      done < <(tail -n +2 "$_m")
+      [[ "${!_run_var}" == "1" ]] || echo "  Note: stage ${_k} is not rerun, so its outputs from the previous fit were removed."
     fi
     rm -f "$_m"
   done
@@ -1222,6 +1255,7 @@ fi
 # Runs before 03-06: it decides the disclosure gate (scheme_horizon_gate.csv) that 03-06 reuse.
 if [[ "$RUN_02" == "1" ]] && ! skip_stage 02; then
   info "02 — Kaplan-Meier curves by PRS quantile groups"
+  remove_legacy_extreme_files
   [[ -f "$FM_MAIN" && -f "$DT_MAIN" ]] || die "Missing 01 outputs — run stage 01 first."
   KM_ARGS=(--models_file "$FM_MAIN" --data_file "$DT_MAIN" --outdir "$WORK_DIR"
            --prefix "$PREFIX" --score_role "$SCORE_ROLE" --role_quantiles "$ROLE_QUANTILES"
@@ -1295,6 +1329,7 @@ fi
 # ============================== Stage 06 ==============================
 if [[ "$RUN_06" == "1" ]] && ! skip_stage 06; then
   info "06 — cumulative incidence & clinical utility"
+  remove_legacy_extreme_files
   [[ -f "$FM_MAIN" ]] || die "Missing 01 output — run stage 01 first."
   # 06 expects an actual stratum LABEL here, not the word "lowest" (which 01
   # uses for --prs_quantile_reference). Passing "lowest" fell through to

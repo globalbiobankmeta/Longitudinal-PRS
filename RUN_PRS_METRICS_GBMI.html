@@ -1534,8 +1534,20 @@ troubleshooting</li>
 </ul>
 <p>The <code>final/</code> folder contains the aggregate outputs and run
 information needed by the coordinating team.</p>
-<div id="disclosure-control-in-final-v1.0.1-rc5-shared-designs-v1.3.0" class="section level3">
-<h3>Disclosure control in <code>final/</code> (v1.0.1-rc5; shared
+<p>Tables by PRS group (Kaplan–Meier, absolute risks, risk differences,
+number needed to screen, PAF) are given for each score: quintiles,
+deciles and the Bottom/Top 1–20% tails versus the middle, each cut on
+that score and named <code>&lt;score&gt;_&lt;scheme&gt;</code>,
+e.g. <code>risk_differences_progression_extreme_5.csv</code>.
+<code>ROLE_QUANTILES</code> (driver option
+<code>--role-quantiles</code>, default <code>all</code>) restricts the
+schemes, e.g. <code>Q5,Q10,extreme_5</code>; the default adds about 10
+seconds per layer on MGB Biobank. Runs before v1.0.1-rc6 cut the extreme
+tails (<code>*_extreme_&lt;p&gt;.csv</code>, no score in the name) on
+the onset PRS only and slightly understated the PAF; resubmitting the
+same jobs with rc6 removes those files and writes the new ones.</p>
+<div id="disclosure-control-in-final-v1.0.1-rc6-shared-designs-v1.3.0" class="section level3">
+<h3>Disclosure control in <code>final/</code> (v1.0.1-rc6; shared
 designs v1.3.0)</h3>
 <p><code>MIN_CELL_COUNT</code> (T) is the smallest non-zero count that
 may appear in, or be derived from, <code>final/</code>. Counts of 1 to

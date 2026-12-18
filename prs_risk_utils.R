@@ -414,7 +414,7 @@ coarsen_attrition <- function(att, thr, cols = c("N_remaining", "events_remainin
 #                  Inf is added and stands for whole-follow-up totals (N, events, rates).
 #   thr          : T (--min-cell-count)
 #   family       : named character vector scheme -> score family (schemes on the same score,
-#                  e.g. extreme_* and onset_Q5/Q10, whose groups are identical, nested or
+#                  e.g. progression_extreme_* and progression_Q5/Q10, whose groups are identical, nested or
 #                  unions of each other). Default: every scheme is its own family.
 #
 # A scheme is published at horizon h only if, for every group g of the scheme AND every
@@ -501,7 +501,7 @@ scheme_horizon_gate <- function(time, status, schemes, horizons, thr, family = N
     ss <- names(family)[family == f & has_groups]
     repeat {
       for (s in ss) reason[s, K] <- scheme_fail(s, K, Pf[[f]], Pg)
-      fixable <- ss[!is.na(reason[ss, K]) & !grepl("^extreme_", ss) &
+      fixable <- ss[!is.na(reason[ss, K]) & !grepl("(^|_)extreme_", ss) &
                     is.na(vapply(ss, function(s) scheme_fail(s, K, integer(0), integer(0)), ""))]
       if (!length(fixable) || !length(Pf[[f]])) break
       last <- max(Pf[[f]]); Pf[[f]] <- setdiff(Pf[[f]], last)
@@ -585,6 +585,42 @@ cross_horizon_keep <- function(time, is_event, members, times, thr) {
   keep
 }
 
+# Score family of a grouping scheme: the role prefix of <role>_Q<k> / <role>_extreme_<p>
+# (onset, outcome, progression, progression_adj). Role-less names (Q5, extreme_5) come from
+# older stage-01 output and are cut on the primary score, the onset PRS.
+scheme_family <- function(scheme) {
+  scheme <- as.character(scheme)
+  fam <- sub("_(Q[0-9]+|extreme_[0-9.]+)$", "", scheme)
+  fam[grepl("^(Q[0-9]+|extreme_[0-9.]+)$", scheme)] <- "onset"
+  fam
+}
+
+# Families are named after the score, but two roles can be given the same (or a monotone
+# equivalent) score, so that a group of one role's scheme is exactly a group of another's.
+# Such schemes must share one horizon chain (rule I), whatever their names: merge the families
+# of any two schemes with an identical group. Candidate groups are matched on size and index
+# sums, then compared exactly.
+merge_families_sharing_groups <- function(sch, fam) {
+  sig <- list()
+  for (s in names(sch)) {
+    if (identical(s, ".all")) next
+    v <- as.character(sch[[s]])
+    for (l in unique(v[!is.na(v)])) { w <- which(!is.na(v) & v == l)
+      sig[[length(sig) + 1L]] <- list(scheme = s, w = w, key = paste(length(w), sum(as.numeric(w)), sum(as.numeric(w)^2))) }
+  }
+  if (length(sig) < 2L) return(fam)
+  keys <- vapply(sig, `[[`, "", "key")
+  for (k in unique(keys[duplicated(keys)])) {
+    ii <- which(keys == k)
+    for (a in ii) for (b in ii) {
+      if (a >= b) next
+      fa <- fam[[sig[[a]]$scheme]]; fb <- fam[[sig[[b]]$scheme]]
+      if (fa != fb && identical(sig[[a]]$w, sig[[b]]$w)) fam[fam == fb] <- fa
+    }
+  }
+  fam
+}
+
 # Build the scheme gate for a stage: `schemes` = names of the published grouping schemes
 # (columns PRS_<name> in DT); horizons = the requested grid recorded by stage 01 (so stages
 # 02 and 06 decide identically), falling back to the stage's own horizons.
@@ -599,10 +635,9 @@ build_scheme_gate <- function(DT, scheme_names, metadata, fallback_horizons, thr
   sch <- setNames(lapply(scheme_names, function(q) DT[[paste0("PRS_", q)]]), scheme_names)
   # The whole cohort is a scheme of its own (cohort-level risks at consecutive horizons).
   sch[[".all"]] <- rep("All", nrow(DT))
-  # Score families: extreme tails are cut on the primary (onset) score.
-  # (bare Q5/Q10 = older stage-01 output without per-role quantiles: also the primary score)
-  fam <- setNames(ifelse(grepl("^(extreme_[0-9.]+|Q[0-9]+)$", names(sch)), "onset", sub("_Q[0-9]+$", "", names(sch))), names(sch))
+  fam <- setNames(scheme_family(names(sch)), names(sch))
   fam[[".all"]] <- ".all"
+  fam <- merge_families_sharing_groups(sch, fam)
   g <- scheme_horizon_gate(DT[[time_col]], DT[[status_col]], sch, grid, thr, family = fam)
   g[, min_cell_count := thr][]
 }

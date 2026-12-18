@@ -121,9 +121,9 @@ option_list <- list(
               help=paste("Which PRS drives the risk strata: 'all' (default), or a comma-separated",
                          "subset of onset,outcome,progression,progression_adj. Legacy behaviour was the primary",
                          "(ONSET) score only.")),
-  make_option("--role_quantiles", type="character", default="Q5,Q10",
-              help=paste("Quantile schemes emitted per role [default: Q5,Q10]; 'all' for every",
-                         "scheme. Extreme-tail schemes stay on the primary score only.")),
+  make_option("--role_quantiles", type="character", default="all",
+              help=paste("Grouping schemes emitted per role, e.g. 'Q5,Q10,extreme_5' [default: all];",
+                         "each is cut on the role's own score (<role>_<scheme>). Must match stage 02.")),
   make_option("--enable_clinical_utility", action="store_true", default=FALSE,
               help=paste("Emit the clinical-utility outputs: net_benefit, clinical_utility_metrics,",
                          "population_attributable_fraction, nns_*, lifetime_risks. These are",
@@ -253,12 +253,24 @@ select_role_quantiles <- function(metadata, score_role, role_quantiles) {
   keep_q <- if (identical(role_quantiles, "all")) NULL
             else trimws(strsplit(role_quantiles, ",")[[1]])
   out <- list()
-  legacy <- metadata$quantiles
-  if (!is.null(legacy)) for (k in grep("^extreme_", names(legacy), value = TRUE)) out[[k]] <- legacy[[k]]
+  # Every scheme, extreme tails included, is cut on each displayed role's own score and keyed
+  # <role>_<scheme>. (Up to rc5 the extreme tails were taken from metadata$quantiles, i.e.
+  # cut on the onset score whatever role was displayed, under role-less names.)
   for (r in roles) {
     rl  <- qb[[r]]
     sel <- if (is.null(keep_q)) names(rl) else intersect(names(rl), keep_q)
     for (k in sel) out[[paste0(r, "_", k)]] <- rl[[k]]
+  }
+  # Stage-01 output older than the per-role extreme tails: keep its onset-based extremes,
+  # under names that say so.
+  legacy <- metadata$quantiles
+  want_ext <- if (is.null(keep_q)) TRUE else any(grepl("^extreme_", keep_q))
+  if (want_ext && "onset" %in% roles && !any(grepl("_extreme_", names(out))) && !is.null(legacy)) {
+    lx <- grep("^extreme_", names(legacy), value = TRUE)
+    if (!is.null(keep_q)) lx <- intersect(lx, keep_q)
+    if (length(lx)) cat("  Note: stage-01 output has no per-role extreme tails; the extreme tails shown",
+                        "(", paste(lx, collapse = ", "), ") are cut on the ONSET score. Rerun stage 01.\n")
+    for (k in lx) out[[k]] <- legacy[[k]]
   }
   cat("  Score roles displayed:", paste(roles, collapse = ", "),
       "| stratifications:", length(out), "\n")
@@ -707,13 +719,28 @@ calculate_rap <- function(surv_curves, stratum_high, stratum_ref, risk_level, mi
   )
 }
 
-calculate_paf <- function(absolute_risks, reference_stratum) {
+# Design share of each group of a scheme: 1/k for k quantiles; p, 1 - 2p and p for the
+# Bottom/Middle/Top p% extreme tails. Fixed by construction, so nothing unpublished enters.
+scheme_design_shares <- function(q_obj, strata) {
+  strata <- as.character(strata)
+  if (!is.null(q_obj$percentile)) {
+    p <- as.numeric(q_obj$percentile) / 100
+    return(setNames(ifelse(strata == "Middle", 1 - 2 * p, p), strata))
+  }
+  k <- q_obj$n_quantiles %||% length(unique(strata))
+  setNames(ifelse(strata == "Q_ref", 2 / k, 1 / k), strata)   # Q_ref = the two middle quantiles
+}
+
+calculate_paf <- function(absolute_risks, reference_stratum, shares) {
   if (nrow(absolute_risks)==0) return(data.table())
-  # Disclosure: uses only PUBLISHED absolute risks (suppressed strata are NA and
-  # dropped by na.rm; under Rule P a failing horizon is all-NA, giving paf = NA).
-  # Weights are the published n_risk values, so nothing unpublished enters.
+  # Disclosure: uses only PUBLISHED absolute risks (suppressed strata are NA; under Rule P a
+  # failing horizon is all-NA, giving paf = NA). The population risk at t is the mixture of
+  # the group risks weighted by each group's share of the cohort at time 0 (the design
+  # share). Up to rc5 the weights were the numbers still at risk at t, which over-weight the
+  # low-risk groups (more of them remain at risk) and so understated pop_risk and the PAF.
   res <- absolute_risks[, .(
-    pop_risk = weighted.mean(ci, w = pmax(n_risk, 1), na.rm=TRUE),
+    pop_risk = if (all(is.finite(ci)) && all(stratum %in% names(shares)))
+                 sum(ci * shares[as.character(stratum)]) / sum(shares[as.character(stratum)]) else NA_real_,
     ref_risk = ci[stratum==reference_stratum][1]
   ), by=time]
   res[!is.finite(pop_risk), pop_risk := NA_real_]
@@ -1258,7 +1285,7 @@ if (isTRUE(opt$enable_clinical_utility)) for (q_name in names(all_results)) {
   if (is.null(all_results[[q_name]])) next
   abs_r <- all_results[[q_name]]$absolute_risks
   ref   <- all_results[[q_name]]$reference
-  paf   <- calculate_paf(abs_r, ref)
+  paf   <- calculate_paf(abs_r, ref, scheme_design_shares(quantile_list[[q_name]], unique(abs_r$stratum)))
   paf[, quantile_type := q_name]
   paf_results[[length(paf_results)+1]] <- paf
 }

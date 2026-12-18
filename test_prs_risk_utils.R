@@ -301,5 +301,34 @@ local({
      identical(usable_sets_conflict(list(m1, m1, m3), c(2, 5, 5), tt, ev, 21), c(FALSE, FALSE, FALSE)))
 })
 
+# 25. scheme_family: per-role extreme tails share their score's family (Top20% of a score is
+#     its quintile Q5, so the two schemes must be checked together across horizons, rule I);
+#     role-less names from older stage-01 output belong to the onset score.
+local({
+  f <- scheme_family(c("progression_Q5", "progression_extreme_20", "progression_adj_extreme_5",
+                       "outcome_Q10", "onset_extreme_1", "extreme_5", "Q5"))
+  ok("25.  scheme_family maps <role>_Q<k> and <role>_extreme_<p> to the role",
+     identical(f, c("progression", "progression", "progression_adj", "outcome", "onset", "onset", "onset")))
+  set.seed(25); n <- 600; x <- rnorm(n); tt <- rexp(n, 0.1); ev <- rbinom(n, 1, 0.5)
+  DT <- data.frame(TIME = tt, PHENO = ev,
+                   PRS_progression_Q5 = paste0("Q", cut(rank(x), 5, labels = FALSE)),
+                   PRS_progression_extreme_20 = ifelse(rank(x) > 0.8 * n, "Top20%", ifelse(rank(x) <= 0.2 * n, "Bottom20%", "Middle")))
+  g <- build_scheme_gate(DT, c("progression_Q5", "progression_extreme_20"),
+                         list(time_support = list(time_points_requested = c(1, 2, 5))), c(1, 2, 5), 10)
+  ok("25b. build_scheme_gate puts a role's extreme tails in that role's family",
+     all(g$family[g$scheme != ".all"] == "progression"))
+})
+
+# 26. Two roles given the same score: their identical groups put the schemes in one family.
+local({
+  set.seed(26); n <- 500; x <- rnorm(n); y <- rnorm(n)
+  q5 <- function(z) paste0("Q", cut(rank(z), 5, labels = FALSE))
+  e20 <- function(z) ifelse(rank(z) > 0.8 * n, "Top20%", ifelse(rank(z) <= 0.2 * n, "Bottom20%", "Middle"))
+  sch <- list(onset_Q5 = q5(x), outcome_extreme_20 = e20(x), progression_Q5 = q5(y), .all = rep("All", n))
+  f <- merge_families_sharing_groups(sch, setNames(c(scheme_family(names(sch)[1:3]), ".all"), names(sch)))
+  ok("26.  families merged when two roles share a group, kept apart otherwise",
+     f[["onset_Q5"]] == f[["outcome_extreme_20"]] && f[["progression_Q5"]] == "progression" && f[[".all"]] == ".all")
+})
+
 cat(sprintf("\n=== %d passed, %d failed ===\n", pass, fail))
 if (fail > 0) quit(status = 1)
